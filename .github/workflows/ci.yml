@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci-gate:
+    name: Verify Build, Tests, Conformance & Signed APK
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Rust toolchain & Android arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Node.js for differential conformance
+        run: node --version
+
+      - name: Ensure Android SDK & NDK (android-34, build-tools;35.0.0)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+          SDKMANAGER=""
+          for cand in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$(command -v sdkmanager || true)"
+          do
+            if [ -n "$cand" ] && [ -x "$cand" ]; then
+              SDKMANAGER="$cand"
+              break
+            fi
+          done
+          if [ -n "$SDKMANAGER" ]; then
+            NEEDED=""
+            [ -f "$SDK_ROOT/platforms/android-34/android.jar" ] || NEEDED="$NEEDED platforms;android-34"
+            [ -d "$SDK_ROOT/build-tools/35.0.0" ] || NEEDED="$NEEDED build-tools;35.0.0"
+            if ! find "$SDK_ROOT/ndk" -type d -path "*/sysroot/usr/lib/aarch64-linux-android/*" 2>/dev/null | grep -q .; then
+              NEEDED="$NEEDED ndk;26.3.11579264"
+            fi
+            if [ -n "$NEEDED" ]; then
+              yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+              "$SDKMANAGER" --sdk_root="$SDK_ROOT" $NEEDED
+            fi
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Prepare Android arm64 micro-sysroot
+        run: ./scripts/setup-sysroot.sh
+
+      - name: Run workspace unit & differential conformance tests
+        run: cargo test --workspace --release
+
+      - name: Build Android runtime (.so) and CLI binary
+        run: |
+          cargo build --release -p android-rt --target aarch64-linux-android
+          cargo build --release -p electron2apk-cli
+          ./target/release/electron2apk doctor
+
+      - name: Run Node.js vs Rust+Boa differential conformance suite
+        run: ./target/release/electron2apk conformance
+
+      - name: Build & verify signed 16 KiB-aligned VoltPad APK
+        run: |
+          ./target/release/electron2apk build examples/voltpad -o dist/voltpad.apk --package dev.kirowin.voltpad --name "VoltPad"
+          BT_DIR="$(ls -1d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)"
+          "$BT_DIR/zipalign" -c -v -P 16 4 dist/voltpad.apk | tail -n 10
+          "$BT_DIR/apksigner" verify --verbose dist/voltpad.apk
+
+      - name: Verify no leaked local user paths
+        run: |
+          if git grep -n -iE "file:///Users/|beingthepraveen"; then
+            echo "Found machine-local path leak in tracked files"
+            exit 1
+          fi
+
+  dependency-review:
+    name: Dependency Vulnerability Review
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run dependency review
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: moderate
