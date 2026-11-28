@@ -2,11 +2,11 @@
 
 > **Desktop apps. Mobile devices. No desktop runtime.**
 
-**`electron2apk`** is a lightweight, Rust-powered Electron compatibility runtime and zero-Gradle Android APK compiler that brings compatible desktop Electron applications (`.asar`, macOS `.dmg`, `.zip`, `.app`, or unpacked directories) to Android without bundling Node.js, Chromium, or `proot`/VMs.
+**`electron2apk`** (`v0.4.0`) is a Rust-powered Electron compatibility runtime and zero-Gradle Android APK compiler that runs compatible desktop Electron applications (`.asar`, macOS `.dmg`, `.zip`, `.app`, or unpacked directories) on `arm64-v8a` Android devices without bundling Node.js, Chromium, or `proot`/VMs.
 
 ---
 
-## Architecture
+## Architecture (`v0.4.0`)
 
 Instead of shipping ~180 MB of Chromium and ~80 MB of Node.js/V8 inside every APK:
 
@@ -14,61 +14,55 @@ Instead of shipping ~180 MB of Chromium and ~80 MB of Node.js/V8 inside every AP
 | :--- | :--- |
 | HTML / CSS / JS Renderer | Same HTML / CSS / JS Renderer |
 | Bundled Chromium (~180 MB) | **Android System WebView** (Zygote-shared, `0 MB` APK overhead) |
-| Node.js + V8 (~80 MB) | **Rust + Boa ES2023 Native Runtime** (`libelectron2apk_rt.so`, **4.11 MB** stripped `aarch64`) |
-| Native `.node` Addons | **Android Native Adapters** (`forkpty`, `SQLiteDatabase`, `AndroidKeyStore`) |
+| Node.js + V8 (~80 MB) | **Rust + Boa ES2023 Native Runtime** (`libelectron2apk_rt.so`, **`4.13 MB`** full / **`4.00 MB`** minimal / **`4.10 MB`** specialized) |
+| Renderer ↔ Main IPC | **Origin-restricted `WebView.createWebMessageChannel()`** (zero `@JavascriptInterface`) |
+| Native `.node` & OS APIs | **Android Adapters** (`forkpty`, `SQLiteDatabase`, `AndroidKeyStore`, Storage Access Framework) |
 
-### Core Modules
-1. **`crates/asar-core/`** — Spec-compliant Chromium Pickle `.asar` reader/extractor/packer, `.dmg` (`hdiutil` macOS) / `.zip` / `.app` stager, and **Static Compatibility Analyzer** (`.node` binary detection, compatibility score %, and capability specialization manifest).
-2. **`crates/android-rt/` (`libelectron2apk_rt.so`)** — Modular [`JsMainEngine`](crates/android-rt/src/engine.rs) runtime running on a dedicated `"electron-main-rs"` thread with:
-   - **Native TC39 ESM Loader (`module_loader.rs`):** Implements Boa's `ModuleLoader` with live ESM bindings, circular dependency caching, JSON modules, `import.meta.url`, and CommonJS fallback.
-   - **Real Event-Loop Timers (`lib.rs`):** `setTimeout` / `setInterval` scheduled via `recv_timeout` on the runtime thread.
-   - **Real Binary `Buffer` + Rust `flate2` `zlib`:** `Uint8Array`-backed `Buffer` (`utf8`, `hex`, `base64`) and native `gzip`/`gunzip`/`deflate`/`inflate`.
-   - **Native Android Adapter Registry (`adapters.rs` & `pty.rs`):**
-     - `node-pty` $\rightarrow$ Bionic `forkpty` (`/dev/ptmx` + `/system/bin/sh` + `TIOCSWINSZ`)
-     - `better-sqlite3` / `node:sqlite` (`DatabaseSync`) $\rightarrow$ Android `SQLiteDatabase` via JNI
-     - `keytar` $\rightarrow$ Hardware-backed `AndroidKeyStore` (`AES/GCM/NoPadding`) via JNI
-   - **Sandboxed Core APIs:** Path-canonicalized `fs` / `fs/promises`, `path`, `os`, `crypto`, `events`, `url`, `util`, `electron` (`app`, `BrowserWindow`, `ipcMain`, `clipboard`, `shell`, `dialog`, `Menu`, `screen`, `session`, `nativeTheme`), `electron-store`, `electron-log`, `electron-updater`.
-3. **`crates/electron2apk-cli/`** — Zero-Gradle APK compiler driving `aapt2`, `javac`, `d8`, `zipalign -P 16` (paired with `-z max-page-size=16384` ELF alignment), and `apksigner`.
-
-### WebView Security Model (`MainActivity.java`)
-- **Per-launch capability token:** A random 128-bit UUID token gates every `@JavascriptInterface` call; `window.__e2aNative` is captured inside the isolated preload closure and deleted from `window` before application scripts run.
-- **Frozen `contextBridge` APIs:** Exposed objects are locked via `Object.freeze` and non-writable `Object.defineProperty`.
-- **Origin-locked navigation:** `shouldOverrideUrlLoading` restricts the WebView strictly to `https://appassets.electron2apk.local/`, routing external `http`/`https` links to Android's system browser.
-- **Filesystem sandboxing:** Rust `fs` rejects any path outside the app's private internal storage (`filesDir`, `cacheDir`, `appDir`).
+### Key Capabilities Added in `v0.4.0`
+1. **Engine-Level Origin-Restricted IPC & Strict CSP (`MainActivity.java`)**:
+   - Eliminated `@JavascriptInterface` (`addJavascriptInterface`) completely so subframes and untrusted contexts have **zero** bridge surface at the Chromium engine level.
+   - All `ipcRenderer` / `ipcMain` traffic travels over `WebView.createWebMessageChannel()` transferred exclusively to `https://appassets.electron2apk.local` (`ev.source === null` + per-launch random handshake secret + capture-phase listener).
+   - Injects strict HTTP security headers (`Content-Security-Policy` with `form-action 'none'; object-src 'none'; base-uri 'self'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: no-referrer`) in `shouldInterceptRequest`.
+2. **Differential Conformance Engine (`electron2apk conformance`)**:
+   - Executes [conformance/suite.mjs](file:///Users/beingthepraveen/Dev/projects/kirowin/conformance/suite.mjs) identically on host **Node.js `v26.3.0`** and **`android-rt` (`BoaMainEngine`)**, comparing every return value, binary output, error `.code`, and async ordering vector (`46/46`, **`100.0%`** parity in [conformance/REPORT.md](file:///Users/beingthepraveen/Dev/projects/kirowin/conformance/REPORT.md)).
+3. **Hardware Keystore Verification (`KeyInfo.getSecurityLevel()`)**:
+   - `keytar.getSecurityLevel()` queries `SecretKeyFactory` / `KeyInfo` on Android rather than assuming hardware backing — verified live on iQOO `I2301` (MediaTek Dimensity 7200, Android 15) as **`TRUSTED_ENVIRONMENT`**.
+4. **4-Metric Compatibility Analyzer, Gap Recorder & `--specialize` Builds**:
+   - `electron2apk inspect` separates **Dependency Coverage %** (`round((supported + adapter) / total * 100)`), **Startup Viability** (`READY` / `NEEDS_REVIEW` / `BLOCKED`), **Core API Conformance**, and **Functional Status**.
+   - Missing external modules/APIs are recorded in `<userData>/__e2a_compat_gaps.json` instead of silent no-ops.
+   - `electron2apk build --specialize` compiles `libelectron2apk_rt.so` with Cargo `--no-default-features --features <needed>`, stripping unused `pty` / `sqlite` / `keytar` / `zlib` Rust code.
+5. **Native Android Storage Access Framework File Picker**:
+   - `dialog.showOpenDialog` and `dialog.showSaveDialog` launch Android's `Intent.ACTION_OPEN_DOCUMENT` and `Intent.ACTION_CREATE_DOCUMENT`, mapping sandboxed mirrors in `filesDir/documents/` back to persistent SAF `content://` URIs across `fs.writeFile` / `fsPromises.open` / `fs.rename`.
 
 ---
 
 ## Quick Start
 
 ```bash
-# 1. Verify toolchain (Java, Android SDK build-tools, Rust .so, ADB)
+# 1. Populate the arm64 Bionic link sysroot (once)
+./scripts/setup-sysroot.sh
+
+# 2. Verify Java, Android SDK build-tools, Rust .so, and ADB devices
 ./target/release/electron2apk doctor
 
-# 2. Analyze compatibility and stripped Chromium bloat before building
-./target/release/electron2apk inspect examples/voltpad
-./target/release/electron2apk inspect /Applications/OpenCode.app
-./target/release/electron2apk inspect /Applications/Discord.app
+# 3. Run the Node.js vs Rust+Boa differential conformance suite
+./target/release/electron2apk conformance
 
-# 3. Pack and compile into a signed, 16KB-aligned arm64-v8a Android APK
-./target/release/electron2apk pack-asar examples/voltpad -o dist/voltpad.asar
-./target/release/electron2apk build dist/voltpad.asar -o dist/voltpad.apk \
-  --package dev.kirowin.voltpad --name "VoltPad" --install --run
+# 4. Inspect an app with 4-metric compatibility analysis
+./target/release/electron2apk inspect examples/voltpad
+
+# 5. Build & deploy a feature-specialized, 16KB-aligned arm64-v8a APK
+./target/release/electron2apk build /tmp/MyApp.dmg -o dist/myapp.apk \
+  --specialize --install --run
 ```
 
 ---
 
 ## Measured Results (Verified Live on iQOO `I2301`, Android 15 `aarch64`)
 
-| Target App | Desktop Size | Static Compat Estimate | Output APK | Bloat Stripped | Build Time |
+| Target App | Input Size | 4-Metric `inspect` | Specialization | Output APK | Key Observations |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **VoltPad v0.3** (ESM + `node-pty` + `node:sqlite` + `keytar` + `zlib`) | `21.7 KB` `.asar` | **100%** (`11` supported, `3` adapters, `0` unsupported) | **`4.15 MB`** (`4.11 MB` `.so`) | — | `3.96 s` |
-| **Official Draw.io Desktop v32.7.4** (`.dmg`) | `378.59 MB` `.app` | **93%** (`18` supported, `8` adapters, `2` unsupported) | **`32.79 MB`** | **82.7% (`313.17 MB`)** | `11.40 s` |
-| **OpenCode Desktop** (`inspect`) | `762.04 MB` `.app` | **80%** (`16` supported, `12` adapters, `4` unsupported incl. `ffi-rs`) | `240.69 MB` payload | **68.4% (`521.35 MB`)** | — |
-| **Discord** (`inspect`) | `514.32 MB` `.app` | **65%** (`19` supported, `3` adapters, `12` unsupported incl. `worker_threads`, `net`/`tls`) | `3.24 MB` payload | **99.4% (`511.08 MB`)** | — |
+| **VoltPad v0.4** (ESM + `node-pty` + `node:sqlite` + `keytar` + `zlib` + SAF) | `24.4 KB` `.asar` | `100%` coverage · `READY` | Full features (`4.13 MB` `.so`) | **`4.17 MB`** | `WebMessageChannel`, `jsIf: false`, `KeyInfo: TRUSTED_ENVIRONMENT`, live `/dev/ptmx` `sh` |
+| **Official Draw.io Desktop v32.7.4** | `378.59 MB` `.app` (`65.41 MB` extracted) | `93%` coverage (`18+8/28`) · `NEEDS_REVIEW` | `--features [zlib]` (`4.10 MB` `.so`) | **`32.79 MB`** | Full main-process boot (`src/main/electron.js`) + `WebMessageChannel` + strict CSP |
 
----
-
-## Current Limitations
-- `.dmg` extraction uses `hdiutil` and therefore requires macOS (Linux/Windows users can pass `.asar`, `.zip`, or unpacked directories).
-- Apps requiring desktop-only `.node` native binaries without an adapter (e.g., `ffi-rs`, `sharp`, `serialport`, `usb`) or full Node TCP/TLS servers (`net`, `tls`, `http.createServer`) are flagged as `UNSUPPORTED` by `electron2apk inspect`.
-- APK assembly still requires Android SDK `build-tools`, `android.jar`, and JDK (`javac`/`keytool`), even though Gradle is omitted.
+See [docs/ARCHITECTURE.md](file:///Users/beingthepraveen/Dev/projects/kirowin/docs/ARCHITECTURE.md), [docs/REPRODUCING_DRAWIO.md](file:///Users/beingthepraveen/Dev/projects/kirowin/docs/REPRODUCING_DRAWIO.md), and [conformance/REPORT.md](file:///Users/beingthepraveen/Dev/projects/kirowin/conformance/REPORT.md) for full reproduction steps and details.

@@ -100,37 +100,73 @@ public final class RustBridge {
 pub fn native_adapters_java() -> &'static str {
     r#"package dev.electron2apk.runtime;
 
+import android.content.ContentResolver;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.OpenableColumns;
 import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
+import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.GCMParameterSpec;
 
 public final class NativeAdapters {
+    private static final String TAG = "Electron2Apk";
     private static volatile Context appContext;
+    private static volatile MainActivity currentActivity;
     private static final AtomicInteger NEXT_DB_ID = new AtomicInteger(1);
     private static final ConcurrentHashMap<Integer, SQLiteDatabase> OPEN_DBS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Uri> SAF_URI_MAP = new ConcurrentHashMap<>();
     private static final String KEY_ALIAS = "e2a_keytar_aes_v1";
     private static final String PREFS_NAME = "e2a_keytar_store";
+    private static final String SAF_PREFS_NAME = "e2a_saf_uris";
 
     public static void init(Context ctx) {
         if (ctx != null) {
             appContext = ctx.getApplicationContext();
+            SharedPreferences safPrefs = appContext.getSharedPreferences(SAF_PREFS_NAME, Context.MODE_PRIVATE);
+            for (Map.Entry<String, ?> entry : safPrefs.getAll().entrySet()) {
+                if (entry.getValue() instanceof String) {
+                    try {
+                        SAF_URI_MAP.put(entry.getKey(), Uri.parse((String) entry.getValue()));
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
+    }
+
+    public static void setActivity(MainActivity activity) {
+        currentActivity = activity;
+    }
+
+    public static void clearActivity(MainActivity activity) {
+        if (currentActivity == activity) {
+            currentActivity = null;
         }
     }
 
@@ -276,6 +312,26 @@ public final class NativeAdapters {
         return kg.generateKey();
     }
 
+    public static String keytarSecurityLevel() {
+        try {
+            SecretKey key = getOrCreateKey();
+            SecretKeyFactory factory = SecretKeyFactory.getInstance(key.getAlgorithm(), "AndroidKeyStore");
+            KeyInfo info = (KeyInfo) factory.getKeySpec(key, KeyInfo.class);
+            if (Build.VERSION.SDK_INT >= 31) {
+                int lvl = info.getSecurityLevel();
+                if (lvl == KeyProperties.SECURITY_LEVEL_STRONGBOX) return "STRONGBOX";
+                if (lvl == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT) return "TRUSTED_ENVIRONMENT";
+                if (lvl == KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE) return "UNKNOWN_SECURE";
+                if (lvl == KeyProperties.SECURITY_LEVEL_SOFTWARE) return "SOFTWARE";
+                return "UNKNOWN";
+            }
+            return info.isInsideSecureHardware() ? "TRUSTED_ENVIRONMENT" : "SOFTWARE";
+        } catch (Throwable t) {
+            Log.w(TAG, "keytarSecurityLevel failed", t);
+            return "ERROR:" + t.getClass().getSimpleName();
+        }
+    }
+
     private static String prefKey(String service, String account) {
         return service + "\u0000" + account;
     }
@@ -325,6 +381,195 @@ public final class NativeAdapters {
         prefs.edit().remove(k).apply();
         return existed;
     }
+
+    private static String sanitizeFileName(String raw, String fallback) {
+        String base = (raw == null || raw.trim().isEmpty()) ? fallback : new File(raw.trim()).getName();
+        String cleaned = base.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_");
+        return cleaned.isEmpty() ? fallback : cleaned;
+    }
+
+    private static String resolveSafDisplayName(Uri uri, String fallback) {
+        if (appContext == null || uri == null) return fallback;
+        try (Cursor c = appContext.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String name = c.getString(idx);
+                    if (name != null && !name.trim().isEmpty()) {
+                        return sanitizeFileName(name, fallback);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        String last = uri.getLastPathSegment();
+        return sanitizeFileName(last, fallback);
+    }
+
+    private static void rememberSafMapping(File localFile, Uri uri) {
+        if (appContext == null || localFile == null || uri == null) return;
+        try {
+            appContext.getContentResolver().takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            );
+        } catch (SecurityException | UnsupportedOperationException ignored) {}
+
+        String absPath = localFile.getAbsolutePath();
+        String canonPath = absPath;
+        try {
+            canonPath = localFile.getCanonicalPath();
+        } catch (Exception ignored) {}
+
+        SAF_URI_MAP.put(absPath, uri);
+        SAF_URI_MAP.put(canonPath, uri);
+
+        SharedPreferences prefs = appContext.getSharedPreferences(SAF_PREFS_NAME, Context.MODE_PRIVATE);
+        prefs.edit()
+                .putString(absPath, uri.toString())
+                .putString(canonPath, uri.toString())
+                .apply();
+    }
+
+    public static String showOpenDialog(String optionsJson) {
+        JSONObject canceled = new JSONObject();
+        try {
+            canceled.put("canceled", true);
+            canceled.put("filePaths", new JSONArray());
+        } catch (Exception ignored) {}
+
+        MainActivity act = currentActivity;
+        if (act == null || appContext == null) return canceled.toString();
+
+        Uri picked = act.awaitOpenDocument("*/*");
+        if (picked == null) return canceled.toString();
+
+        try {
+            File docsDir = new File(appContext.getFilesDir(), "documents");
+            if (!docsDir.exists()) docsDir.mkdirs();
+            String name = resolveSafDisplayName(picked, "opened_file");
+            File dest = new File(docsDir, name);
+
+            try (InputStream in = appContext.getContentResolver().openInputStream(picked);
+                 FileOutputStream out = new FileOutputStream(dest)) {
+                if (in == null) return canceled.toString();
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+            }
+
+            rememberSafMapping(dest, picked);
+            String finalPath = dest.getCanonicalPath();
+            JSONObject ok = new JSONObject();
+            ok.put("canceled", false);
+            JSONArray paths = new JSONArray();
+            paths.put(finalPath);
+            ok.put("filePaths", paths);
+            Log.i(TAG, "SAF showOpenDialog imported " + name + " -> " + finalPath);
+            return ok.toString();
+        } catch (Throwable t) {
+            Log.w(TAG, "SAF showOpenDialog failed", t);
+            return canceled.toString();
+        }
+    }
+
+    public static String showSaveDialog(String optionsJson) {
+        JSONObject canceled = new JSONObject();
+        try {
+            canceled.put("canceled", true);
+            canceled.put("filePath", "");
+        } catch (Exception ignored) {}
+
+        MainActivity act = currentActivity;
+        if (act == null || appContext == null) return canceled.toString();
+
+        String defaultName = "Untitled Diagram.drawio";
+        String mimeType = "application/octet-stream";
+        try {
+            JSONObject opts = new JSONObject(optionsJson == null ? "{}" : optionsJson);
+            String dp = opts.optString("defaultPath", "");
+            if (!dp.isEmpty()) {
+                defaultName = sanitizeFileName(dp, defaultName);
+            }
+            JSONArray filters = opts.optJSONArray("filters");
+            if (filters != null && filters.length() > 0) {
+                JSONObject firstFilter = filters.optJSONObject(0);
+                if (firstFilter != null) {
+                    JSONArray exts = firstFilter.optJSONArray("extensions");
+                    if (exts != null && exts.length() > 0) {
+                        String ext = exts.optString(0, "").replace(".", "").trim();
+                        if (!ext.isEmpty() && !"*".equals(ext) && !defaultName.contains(".")) {
+                            defaultName = defaultName + "." + ext;
+                        }
+                    }
+                }
+            }
+            if (defaultName.endsWith(".png")) mimeType = "image/png";
+            else if (defaultName.endsWith(".svg")) mimeType = "image/svg+xml";
+            else if (defaultName.endsWith(".pdf")) mimeType = "application/pdf";
+            else if (defaultName.endsWith(".json")) mimeType = "application/json";
+            else if (defaultName.endsWith(".txt") || defaultName.endsWith(".md")) mimeType = "text/plain";
+        } catch (Exception ignored) {}
+
+        Uri picked = act.awaitCreateDocument(mimeType, defaultName);
+        if (picked == null) return canceled.toString();
+
+        try {
+            File docsDir = new File(appContext.getFilesDir(), "documents");
+            if (!docsDir.exists()) docsDir.mkdirs();
+            String finalName = resolveSafDisplayName(picked, defaultName);
+            File dest = new File(docsDir, finalName);
+            if (!dest.exists()) {
+                new FileOutputStream(dest).close();
+            }
+            rememberSafMapping(dest, picked);
+            String finalPath = dest.getCanonicalPath();
+            JSONObject ok = new JSONObject();
+            ok.put("canceled", false);
+            ok.put("filePath", finalPath);
+            Log.i(TAG, "SAF showSaveDialog bound " + finalPath + " -> " + picked);
+            return ok.toString();
+        } catch (Throwable t) {
+            Log.w(TAG, "SAF showSaveDialog failed", t);
+            return canceled.toString();
+        }
+    }
+
+    public static void syncPathToSafIfMapped(String localPath) {
+        if (appContext == null || localPath == null || localPath.isEmpty()) return;
+        File f = new File(localPath);
+        if (!f.isFile()) return;
+        Uri target = SAF_URI_MAP.get(localPath);
+        if (target == null) {
+            try {
+                target = SAF_URI_MAP.get(f.getCanonicalPath());
+            } catch (Exception ignored) {}
+        }
+        if (target == null) return;
+
+        try {
+            ContentResolver cr = appContext.getContentResolver();
+            OutputStream out = null;
+            try {
+                out = cr.openOutputStream(target, "wt");
+            } catch (Exception ignored) {
+                out = cr.openOutputStream(target, "w");
+            }
+            if (out == null) return;
+            try (FileInputStream in = new FileInputStream(f); OutputStream closeOut = out) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    closeOut.write(buf, 0, n);
+                }
+                closeOut.flush();
+            }
+            Log.i(TAG, "SAF synced " + f.getName() + " (" + f.length() + " B) -> " + target);
+        } catch (Throwable t) {
+            Log.w(TAG, "SAF sync failed for " + localPath, t);
+        }
+    }
 }
 "#
 }
@@ -356,6 +601,7 @@ pub fn main_activity_java(
 import android.app.Activity;
 import android.content.Intent;
 import android.content.res.AssetManager;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -364,8 +610,9 @@ import android.os.Looper;
 import android.util.Log;
 import android.view.ViewGroup;
 import android.webkit.ConsoleMessage;
-import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
+import android.webkit.WebMessage;
+import android.webkit.WebMessagePort;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -383,16 +630,23 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 public final class MainActivity extends Activity {{
     private static final String TAG = "Electron2Apk";
     private static final String ORIGIN_HOST = "appassets.electron2apk.local";
-    private static final String ORIGIN_BASE = "https://" + ORIGIN_HOST + "/";
+    private static final String ORIGIN_URI_STR = "https://" + ORIGIN_HOST;
+    private static final String ORIGIN_BASE = ORIGIN_URI_STR + "/";
+    private static final int REQ_OPEN_DOCUMENT = 4001;
+    private static final int REQ_CREATE_DOCUMENT = 4002;
 
     private static final String APP_NAME = "{app_name}";
     private static final String APP_VERSION = "{app_version}";
@@ -404,8 +658,10 @@ public final class MainActivity extends Activity {{
     private static final String ALLOWED_CAPS_JSON = "{allowed_caps_json}";
     private static final boolean MOBILE_ADAPT = {mobile_flag};
 
-    private final String bridgeToken = UUID.randomUUID().toString();
+    private final String bridgeInitMagic = "__e2a_port_init__:" + UUID.randomUUID().toString();
     private WebView webView;
+    private volatile WebMessagePort activeJsPort;
+    private volatile boolean portBoundForLoad = false;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService ipcExecutor = Executors.newSingleThreadExecutor();
     private volatile String resolvedEntryHtml = DEFAULT_ENTRY_HTML;
@@ -413,11 +669,16 @@ public final class MainActivity extends Activity {{
     private volatile String resolvedPreload = DEFAULT_PRELOAD;
     private volatile boolean isResumed = false;
 
+    private final Object safLock = new Object();
+    private CountDownLatch safLatch;
+    private Uri safResultUri;
+    private int safPendingCode;
+
     private final Runnable eventPump = new Runnable() {{
         @Override
         public void run() {{
             if (!isResumed) return;
-            if (RustBridge.nativeHasRendererEvents()) {{
+            if (activeJsPort != null && RustBridge.nativeHasRendererEvents()) {{
                 ipcExecutor.execute(MainActivity.this::drainRendererEventsToWebView);
             }}
             mainHandler.postDelayed(this, 50);
@@ -428,6 +689,7 @@ public final class MainActivity extends Activity {{
     protected void onCreate(Bundle savedInstanceState) {{
         super.onCreate(savedInstanceState);
         NativeAdapters.init(this);
+        NativeAdapters.setActivity(this);
 
         FrameLayout root = new FrameLayout(this);
         try {{
@@ -458,7 +720,8 @@ public final class MainActivity extends Activity {{
         settings.setLoadWithOverviewMode(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
 
-        webView.addJavascriptInterface(new E2ABridge(), "__e2aNative");
+        // NOTE: Zero direct JS-object bridge annotations registered on this WebView.
+        // All IPC travels over origin-restricted WebView.createWebMessageChannel() ports.
 
         webView.setWebChromeClient(new WebChromeClient() {{
             @Override
@@ -470,13 +733,27 @@ public final class MainActivity extends Activity {{
 
         webView.setWebViewClient(new WebViewClient() {{
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {{
+                super.onPageStarted(view, url, favicon);
+                activeJsPort = null;
+                portBoundForLoad = false;
+            }}
+
+            @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {{
                 Uri url = request.getUrl();
                 if (url == null) return true;
-                if ("https".equalsIgnoreCase(url.getScheme()) && ORIGIN_HOST.equalsIgnoreCase(url.getHost())) {{
+                String scheme = url.getScheme() == null ? "" : url.getScheme().toLowerCase();
+                String host = url.getHost() == null ? "" : url.getHost();
+                if ("https".equals(scheme) && ORIGIN_HOST.equalsIgnoreCase(host)) {{
                     return false;
                 }}
-                if ("http".equalsIgnoreCase(url.getScheme()) || "https".equalsIgnoreCase(url.getScheme())) {{
+                if (!request.isForMainFrame()) {{
+                    if ("about".equals(scheme)) return false;
+                    Log.w(TAG, "Blocked untrusted subframe navigation: " + url);
+                    return true;
+                }}
+                if ("http".equals(scheme) || "https".equals(scheme)) {{
                     try {{
                         startActivity(new Intent(Intent.ACTION_VIEW, url));
                     }} catch (Exception ignored) {{}}
@@ -499,11 +776,19 @@ public final class MainActivity extends Activity {{
                     path = path.substring(1);
                 }}
 
+                Map<String, String> secHeaders = new HashMap<>();
+                secHeaders.put("X-Content-Type-Options", "nosniff");
+                secHeaders.put("Referrer-Policy", "no-referrer");
+                secHeaders.put("X-Frame-Options", "SAMEORIGIN");
+
                 if ("__e2a_preload__.js".equals(path)) {{
                     String js = buildPreloadBundle();
                     return new WebResourceResponse(
                             "application/javascript",
                             "UTF-8",
+                            200,
+                            "OK",
+                            secHeaders,
                             new ByteArrayInputStream(js.getBytes(StandardCharsets.UTF_8))
                     );
                 }}
@@ -511,6 +796,16 @@ public final class MainActivity extends Activity {{
                 try {{
                     byte[] data = readAssetBytes("app/" + path);
                     String mime = guessMime(path);
+                    if ("text/html".equals(mime)) {{
+                        secHeaders.put(
+                                "Content-Security-Policy",
+                                "default-src 'self' https: data: blob: 'unsafe-inline' 'unsafe-eval'; " +
+                                "frame-src 'self' about: blob: data:; " +
+                                "object-src 'none'; " +
+                                "form-action 'none'; " +
+                                "base-uri 'self'"
+                        );
+                    }}
                     if ("text/html".equals(mime) && path.equals(resolvedEntryHtml)) {{
                         String html = new String(data, StandardCharsets.UTF_8);
                         String inject = "<script src=\"" + ORIGIN_BASE + "__e2a_preload__.js\"></script>";
@@ -524,10 +819,10 @@ public final class MainActivity extends Activity {{
                         }}
                         data = patched.getBytes(StandardCharsets.UTF_8);
                     }}
-                    return new WebResourceResponse(mime, "UTF-8", new ByteArrayInputStream(data));
+                    return new WebResourceResponse(mime, "UTF-8", 200, "OK", secHeaders, new ByteArrayInputStream(data));
                 }} catch (IOException e) {{
                     Log.w(TAG, "Missing asset: app/" + path);
-                    return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", null,
+                    return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", secHeaders,
                             new ByteArrayInputStream(("Not found: " + path).getBytes(StandardCharsets.UTF_8)));
                 }}
             }}
@@ -535,6 +830,10 @@ public final class MainActivity extends Activity {{
             @Override
             public void onPageFinished(WebView view, String url) {{
                 super.onPageFinished(view, url);
+                if (url != null && url.startsWith(ORIGIN_BASE) && !portBoundForLoad) {{
+                    attachWebMessagePort(view);
+                    portBoundForLoad = true;
+                }}
                 ipcExecutor.execute(() -> {{
                     RustBridge.nativeSendIpc("__e2a:did-finish-load", "[]");
                     drainRendererEventsToWebView();
@@ -580,9 +879,131 @@ public final class MainActivity extends Activity {{
         }});
     }}
 
+    private void attachWebMessagePort(WebView view) {{
+        WebMessagePort[] channel = view.createWebMessageChannel();
+        final WebMessagePort localPort = channel[0];
+        activeJsPort = localPort;
+
+        localPort.setWebMessageCallback(new WebMessagePort.WebMessageCallback() {{
+            @Override
+            public void onMessage(WebMessagePort port, WebMessage message) {{
+                if (message == null || message.getData() == null) return;
+                handleRendererPortMessage(localPort, message.getData());
+            }}
+        }}, mainHandler);
+
+        view.postWebMessage(
+                new WebMessage(bridgeInitMagic, new WebMessagePort[]{{ channel[1] }}),
+                Uri.parse(ORIGIN_URI_STR)
+        );
+        Log.i(TAG, "WebMessageChannel bound exclusively to origin " + ORIGIN_URI_STR);
+    }}
+
+    private void handleRendererPortMessage(final WebMessagePort replyPort, final String rawJson) {{
+        ipcExecutor.execute(() -> {{
+            try {{
+                JSONObject req = new JSONObject(rawJson);
+                String kind = req.optString("type", "");
+                if ("invoke".equals(kind)) {{
+                    int reqId = req.optInt("reqId", -1);
+                    String ch = req.optString("channel", "");
+                    String argsJson = req.optString("args", "[]");
+                    String respJson = RustBridge.nativeInvokeIpc(ch, argsJson);
+
+                    JSONObject reply = new JSONObject();
+                    reply.put("type", "ipcResult");
+                    reply.put("reqId", reqId);
+                    reply.put("resp", respJson);
+                    final String payload = reply.toString();
+                    mainHandler.post(() -> {{
+                        try {{
+                            replyPort.postMessage(new WebMessage(payload));
+                        }} catch (Exception ignored) {{}}
+                    }});
+                    drainRendererEventsToWebView();
+                }} else if ("send".equals(kind)) {{
+                    String ch = req.optString("channel", "");
+                    String argsJson = req.optString("args", "[]");
+                    RustBridge.nativeSendIpc(ch, argsJson);
+                    drainRendererEventsToWebView();
+                }} else if ("telemetry".equals(kind)) {{
+                    int reqId = req.optInt("reqId", -1);
+                    String snap = RustBridge.nativeGetTelemetry();
+                    JSONObject reply = new JSONObject();
+                    reply.put("type", "telemetryResult");
+                    reply.put("reqId", reqId);
+                    reply.put("data", snap);
+                    final String payload = reply.toString();
+                    mainHandler.post(() -> {{
+                        try {{
+                            replyPort.postMessage(new WebMessage(payload));
+                        }} catch (Exception ignored) {{}}
+                    }});
+                }}
+            }} catch (Exception e) {{
+                Log.w(TAG, "Failed handling WebMessageChannel payload", e);
+            }}
+        }});
+    }}
+
+    public Uri awaitOpenDocument(String mimeType) {{
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType(mimeType == null || mimeType.isEmpty() ? "*/*" : mimeType);
+        return awaitSafIntent(intent, REQ_OPEN_DOCUMENT);
+    }}
+
+    public Uri awaitCreateDocument(String mimeType, String defaultName) {{
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType(mimeType == null || mimeType.isEmpty() ? "application/octet-stream" : mimeType);
+        intent.putExtra(Intent.EXTRA_TITLE, defaultName);
+        return awaitSafIntent(intent, REQ_CREATE_DOCUMENT);
+    }}
+
+    private Uri awaitSafIntent(Intent intent, int reqCode) {{
+        CountDownLatch latch;
+        synchronized (safLock) {{
+            safLatch = new CountDownLatch(1);
+            safResultUri = null;
+            safPendingCode = reqCode;
+            latch = safLatch;
+        }}
+        mainHandler.post(() -> {{
+            try {{
+                startActivityForResult(intent, reqCode);
+            }} catch (Exception e) {{
+                Log.e(TAG, "Failed starting SAF intent", e);
+                synchronized (safLock) {{
+                    if (safLatch != null) safLatch.countDown();
+                }}
+            }}
+        }});
+        try {{
+            latch.await(180, TimeUnit.SECONDS);
+        }} catch (InterruptedException ignored) {{}}
+        synchronized (safLock) {{
+            return safResultUri;
+        }}
+    }}
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {{
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_OPEN_DOCUMENT || requestCode == REQ_CREATE_DOCUMENT) {{
+            synchronized (safLock) {{
+                if (requestCode == safPendingCode) {{
+                    safResultUri = (resultCode == RESULT_OK && data != null) ? data.getData() : null;
+                    if (safLatch != null) safLatch.countDown();
+                }}
+            }}
+        }}
+    }}
+
     @Override
     protected void onResume() {{
         super.onResume();
+        NativeAdapters.setActivity(this);
         isResumed = true;
         mainHandler.postDelayed(eventPump, 50);
     }}
@@ -596,6 +1017,7 @@ public final class MainActivity extends Activity {{
 
     @Override
     protected void onDestroy() {{
+        NativeAdapters.clearActivity(this);
         super.onDestroy();
         ipcExecutor.shutdownNow();
     }}
@@ -762,36 +1184,62 @@ public final class MainActivity extends Activity {{
             "(function() {{\n" +
             "  if (window.__e2aBootstrapped) return;\n" +
             "  window.__e2aBootstrapped = true;\n" +
-            "  const _native = window.__e2aNative;\n" +
-            "  const _tok = " + JSONObject.quote(bridgeToken) + ";\n" +
-            "  try {{ delete window.__e2aNative; }} catch (_) {{}}\n" +
-            "  if (window.__e2aNative) {{ try {{ Object.defineProperty(window, '__e2aNative', {{ value: undefined, writable: false, configurable: false }}); }} catch (_) {{}} }}\n" +
+            "  let port = null;\n" +
+            "  const outbox = [];\n" +
             "  const pending = new Map();\n" +
+            "  const telemetryPending = new Map();\n" +
             "  const listeners = new Map();\n" +
+            "  let lastTelemetry = null;\n" +
             "  let nextReq = 1;\n" +
-            "  window.__e2aResolve = function(reqId, respJson) {{\n" +
-            "    const entry = pending.get(reqId);\n" +
-            "    if (!entry) return;\n" +
-            "    pending.delete(reqId);\n" +
-            "    try {{\n" +
-            "      const resp = JSON.parse(respJson);\n" +
-            "      if (resp.ok) entry.resolve(resp.data);\n" +
-            "      else entry.reject(new Error(resp.error || 'IPC error'));\n" +
-            "    }} catch (e) {{ entry.reject(e); }}\n" +
-            "  }};\n" +
-            "  window.__e2aEmit = function(channel, argsJson) {{\n" +
-            "    const list = listeners.get(channel) || [];\n" +
-            "    let args = [];\n" +
-            "    try {{ args = JSON.parse(argsJson || '[]'); }} catch (_) {{}}\n" +
-            "    for (const fn of list) fn({{}}, ...args);\n" +
-            "  }};\n" +
+            "  function sendOverPort(obj) {{\n" +
+            "    const msg = JSON.stringify(obj);\n" +
+            "    if (port) port.postMessage(msg);\n" +
+            "    else outbox.push(msg);\n" +
+            "  }}\n" +
+            "  function onPortMessage(ev) {{\n" +
+            "    let pkt;\n" +
+            "    try {{ pkt = JSON.parse(ev.data); }} catch (_) {{ return; }}\n" +
+            "    if (pkt.type === 'ipcResult') {{\n" +
+            "      const entry = pending.get(pkt.reqId);\n" +
+            "      if (!entry) return;\n" +
+            "      pending.delete(pkt.reqId);\n" +
+            "      try {{\n" +
+            "        const resp = JSON.parse(pkt.resp);\n" +
+            "        if (resp.ok) entry.resolve(resp.data);\n" +
+            "        else entry.reject(new Error(resp.error || 'IPC error'));\n" +
+            "      }} catch (e) {{ entry.reject(e); }}\n" +
+            "      sendOverPort({{ type: 'telemetry', reqId: -1 }});\n" +
+            "    }} else if (pkt.type === 'ipcEvent') {{\n" +
+            "      const list = [...(listeners.get(pkt.channel) || [])];\n" +
+            "      let args = [];\n" +
+            "      try {{ args = JSON.parse(pkt.args || '[]'); }} catch (_) {{}}\n" +
+            "      for (const fn of list) fn({{}}, ...args);\n" +
+            "    }} else if (pkt.type === 'telemetryResult') {{\n" +
+            "      try {{ lastTelemetry = JSON.parse(pkt.data); }} catch (_) {{}}\n" +
+            "      const fn = telemetryPending.get(pkt.reqId);\n" +
+            "      if (fn) {{ telemetryPending.delete(pkt.reqId); fn(lastTelemetry); }}\n" +
+            "    }}\n" +
+            "  }}\n" +
+            "  const _initMagic = " + JSONObject.quote(bridgeInitMagic) + ";\n" +
+            "  function onInitPort(ev) {{\n" +
+            "    const okOrigin = !ev.origin || ev.origin === 'null' || ev.origin === " + JSONObject.quote(ORIGIN_URI_STR) + ";\n" +
+            "    if (!okOrigin || ev.source !== null || ev.data !== _initMagic || !ev.ports || !ev.ports[0]) return;\n" +
+            "    ev.stopImmediatePropagation();\n" +
+            "    window.removeEventListener('message', onInitPort, true);\n" +
+            "    port = ev.ports[0];\n" +
+            "    port.onmessage = onPortMessage;\n" +
+            "    if (port.start) port.start();\n" +
+            "    while (outbox.length > 0) port.postMessage(outbox.shift());\n" +
+            "    port.postMessage(JSON.stringify({{ type: 'telemetry', reqId: -1 }}));\n" +
+            "  }}\n" +
+            "  window.addEventListener('message', onInitPort, true);\n" +
             "  const ipcRenderer = Object.freeze({{\n" +
             "    invoke: (channel, ...args) => new Promise((resolve, reject) => {{\n" +
             "      const id = nextReq++;\n" +
             "      pending.set(id, {{ resolve, reject }});\n" +
-            "      _native.invoke(_tok, id, String(channel), JSON.stringify(args));\n" +
+            "      sendOverPort({{ type: 'invoke', reqId: id, channel: String(channel), args: JSON.stringify(args) }});\n" +
             "    }}),\n" +
-            "    send: (channel, ...args) => _native.send(_tok, String(channel), JSON.stringify(args)),\n" +
+            "    send: (channel, ...args) => sendOverPort({{ type: 'send', channel: String(channel), args: JSON.stringify(args) }}),\n" +
             "    on: (channel, fn) => {{\n" +
             "      const ch = String(channel);\n" +
             "      if (!listeners.has(ch)) listeners.set(ch, []);\n" +
@@ -816,14 +1264,26 @@ public final class MainActivity extends Activity {{
             "  }});\n" +
             "  const webUtils = Object.freeze({{ getPathForFile: (f) => (f && f.name) || '' }});\n" +
             "  const electronShim = Object.freeze({{ ipcRenderer, contextBridge, webUtils }});\n" +
-            "  window.__electron2apk = Object.freeze({{\n" +
-            "    getTelemetry: () => JSON.parse(_native.getTelemetry(_tok)),\n" +
+            "  Object.defineProperty(window, '__electron2apk', {{\n" +
+            "    value: Object.freeze({{\n" +
+            "      transport: 'WebMessageChannel',\n" +
+            "      hasJavascriptInterface: () => ('__e2aNative' in window),\n" +
+            "      getTelemetry: () => lastTelemetry,\n" +
+            "      getTelemetryAsync: () => new Promise((resolve) => {{\n" +
+            "        const id = nextReq++;\n" +
+            "        telemetryPending.set(id, resolve);\n" +
+            "        sendOverPort({{ type: 'telemetry', reqId: id }});\n" +
+            "      }}),\n" +
+            "    }}),\n" +
+            "    writable: false,\n" +
+            "    configurable: false,\n" +
+            "    enumerable: true,\n" +
             "  }});\n" +
             "  const requireShim = (id) => {{\n" +
             "    if (id === 'electron') return electronShim;\n" +
             "    throw new Error('Unsupported preload require: ' + id);\n" +
             "  }};\n" +
-            "  if (!window.process) window.process = {{ argv: [], type: 'renderer', platform: 'android', arch: 'arm64', versions: {{ electron: '33.0.0-e2a', node: '22.0.0-boa', chrome: '130.0', rust: '1.99' }} }};\n" +
+            "  if (!window.process) window.process = {{ argv: [], type: 'renderer', platform: 'android', arch: 'arm64', versions: {{ electron: '33.0.0-e2a', node: '22.0.0-boa', chrome: 'Android-WebView', rust: '1.99' }} }};\n" +
             mobileHook +
             "  (function(require) {{\n" +
             userPreload + "\n" +
@@ -833,6 +1293,8 @@ public final class MainActivity extends Activity {{
     }}
 
     private void drainRendererEventsToWebView() {{
+        final WebMessagePort port = activeJsPort;
+        if (port == null) return;
         try {{
             String eventsJson = RustBridge.nativeDrainRendererEvents();
             JSONArray arr = new JSONArray(eventsJson);
@@ -853,45 +1315,19 @@ public final class MainActivity extends Activity {{
                     }}
                     continue;
                 }}
-                String js = "window.__e2aEmit && window.__e2aEmit(" + JSONObject.quote(ch) + "," + JSONObject.quote(argsStr) + ");";
-                mainHandler.post(() -> webView.evaluateJavascript(js, null));
+                JSONObject pkt = new JSONObject();
+                pkt.put("type", "ipcEvent");
+                pkt.put("channel", ch);
+                pkt.put("args", argsStr);
+                final String payload = pkt.toString();
+                mainHandler.post(() -> {{
+                    try {{
+                        port.postMessage(new WebMessage(payload));
+                    }} catch (Exception ignored) {{}}
+                }});
             }}
         }} catch (Exception e) {{
             Log.w(TAG, "drainRendererEvents error", e);
-        }}
-    }}
-
-    public final class E2ABridge {{
-        private void verifyToken(String token) {{
-            if (!bridgeToken.equals(token)) {{
-                throw new SecurityException("Unauthorized electron2apk bridge call");
-            }}
-        }}
-
-        @JavascriptInterface
-        public void invoke(final String token, final int reqId, final String channel, final String argsJson) {{
-            verifyToken(token);
-            ipcExecutor.execute(() -> {{
-                String respJson = RustBridge.nativeInvokeIpc(channel, argsJson);
-                String js = "window.__e2aResolve && window.__e2aResolve(" + reqId + "," + JSONObject.quote(respJson) + ");";
-                mainHandler.post(() -> webView.evaluateJavascript(js, null));
-                drainRendererEventsToWebView();
-            }});
-        }}
-
-        @JavascriptInterface
-        public void send(final String token, final String channel, final String argsJson) {{
-            verifyToken(token);
-            ipcExecutor.execute(() -> {{
-                RustBridge.nativeSendIpc(channel, argsJson);
-                drainRendererEventsToWebView();
-            }});
-        }}
-
-        @JavascriptInterface
-        public String getTelemetry(final String token) {{
-            verifyToken(token);
-            return RustBridge.nativeGetTelemetry();
         }}
     }}
 }}
@@ -1020,3 +1456,50 @@ fn encode_rgba_png(w: u32, h: u32, scanlines: &[u8]) -> Vec<u8> {
     push_chunk(&mut png, b"IEND", &[]);
     png
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn security_regression_zero_javascript_interface_and_strict_csp() {
+        let java = main_activity_java(
+            "TestApp",
+            "1.0.0",
+            "main.js",
+            "index.html",
+            Some("preload.js"),
+            "#0b0e14",
+            "stamp-1",
+            "[]",
+            true,
+        );
+
+        assert!(
+            !java.contains("addJavascriptInterface"),
+            "WebView must not expose addJavascriptInterface"
+        );
+        assert!(
+            !java.contains("@JavascriptInterface"),
+            "MainActivity must not define @JavascriptInterface methods"
+        );
+        assert!(java.contains("createWebMessageChannel()"));
+        assert!(java.contains("postWebMessage"));
+        assert!(java.contains("setAllowFileAccess(false)"));
+        assert!(java.contains("setAllowContentAccess(false)"));
+        assert!(java.contains("Content-Security-Policy"));
+        assert!(java.contains("form-action 'none'"));
+        assert!(java.contains("object-src 'none'"));
+        assert!(java.contains("!request.isForMainFrame()"));
+        assert!(java.contains("ev.source !== null"));
+        assert!(java.contains("bridgeInitMagic"));
+
+        let adapters = native_adapters_java();
+        assert!(adapters.contains("keytarSecurityLevel"));
+        assert!(adapters.contains("getSecurityLevel"));
+        assert!(adapters.contains("showOpenDialog"));
+        assert!(adapters.contains("showSaveDialog"));
+        assert!(adapters.contains("syncPathToSafIfMapped"));
+    }
+}
+

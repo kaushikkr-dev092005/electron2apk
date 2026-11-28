@@ -1,8 +1,8 @@
 # Reproducing Official Draw.io Desktop v32.7.4 on Android
 
-This guide reproduces the `electron2apk v0.3` **Draw.io Desktop** build from the official upstream macOS arm64 release (`378.59 MB` `.app` bundle $\rightarrow$ `32.79 MB` Android `.apk`).
+This guide reproduces the `electron2apk v0.4.0` **Draw.io Desktop** build from the official upstream macOS arm64 release (`378.59 MB` `.app` bundle $\rightarrow$ `32.79 MB` specialized Android `.apk`).
 
-> **Benchmark Note:** The uncompressed macOS `.app` directory (`378.59 MB`) and compressed Android `.apk` archive (`32.79 MB`) use different packaging formats. Inside the bundle, the application's own `.asar` + HTML/JS/CSS payload is **`57.20 MB`** raw (**`82.7%`** of raw desktop bundle bytes stripped by omitting Chromium and Electron frameworks).
+> **Benchmark Note:** The uncompressed macOS `.app` directory (`378.59 MB`) and compressed Android `.apk` archive (`32.79 MB`) use different packaging formats. Inside the bundle, the application's extracted payload is **`65.41 MB`** (`4,068` files) — `electron2apk` omits Chromium and desktop Electron frameworks completely and uses `--specialize` to compile only the `zlib` native adapter (`4.10 MB` `libelectron2apk_rt.so`).
 
 ## Prerequisites
 
@@ -28,17 +28,18 @@ cargo build --release -p electron2apk-cli
 curl -L -o /tmp/drawio.dmg \
   "https://github.com/jgraph/drawio-desktop/releases/download/v32.7.4/draw.io-arm64-32.7.4.dmg"
 
-# 5. Inspect compatibility & stripped desktop framework overhead
+# 5. Inspect 4-metric compatibility & specialized capabilities
 ./target/release/electron2apk inspect /tmp/drawio.dmg
 
-# 6. Build signed, 16KB-aligned arm64-v8a APK & deploy over ADB
+# 6. Build signed, 16KB-aligned, feature-specialized arm64-v8a APK & deploy over ADB
 ./target/release/electron2apk build /tmp/drawio.dmg \
   -o dist/drawio.apk \
   --package dev.kirowin.drawio \
   --name "Draw.io" \
+  --specialize \
   --install --run
 
-# 7. Verify main-process JS bootstrap & native runtime logs
+# 7. Verify WebMessageChannel origin binding & main-process JS bootstrap
 adb logcat -d | grep -E "Electron2Apk"
 ```
 
@@ -47,4 +48,5 @@ Expected log signature on device:
 ```text
 Electron2ApkRt: Initialized Electron main.js -> title='Draw.io' entry='drawio/src/main/webapp/index.html'
 Electron2Apk: RustBridge.nativeInit -> {"ok":true,"title":"Draw.io","entryHtml":"drawio/src/main/webapp/index.html",...}
+Electron2Apk: WebMessageChannel bound exclusively to origin https://appassets.electron2apk.local
 ```

@@ -5,6 +5,8 @@ contextBridge.exposeInMainWorld('voltpad', {
   listNotes: () => ipcRenderer.invoke('notes:list'),
   saveNote: (note) => ipcRenderer.invoke('notes:save', note),
   deleteNote: (id) => ipcRenderer.invoke('notes:delete', id),
+  importNoteSaf: () => ipcRenderer.invoke('notes:importSaf'),
+  exportNoteSaf: (note) => ipcRenderer.invoke('notes:exportSaf', note),
   benchPing: (seq) => ipcRenderer.invoke('bench:ipc', seq),
   runAdaptersSelfTest: () => ipcRenderer.invoke('adapters:selftest'),
   startTerminal: () => ipcRenderer.invoke('terminal:start'),
@@ -14,4 +16,11 @@ contextBridge.exposeInMainWorld('voltpad', {
   onBooted: (cb) => ipcRenderer.on('runtime:booted', (_evt, data) => cb(data)),
   getNativeTelemetry: () =>
     window.__electron2apk ? window.__electron2apk.getTelemetry() : null,
+  getTransportInfo: () =>
+    window.__electron2apk
+      ? {
+          transport: window.__electron2apk.transport,
+          jsInterfaceExposed: window.__electron2apk.hasJavascriptInterface(),
+        }
+      : { transport: 'Desktop', jsInterfaceExposed: false },
 });

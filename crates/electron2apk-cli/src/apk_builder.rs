@@ -4,6 +4,7 @@ use asar_core::{stage_input, AppManifest};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
@@ -17,6 +18,7 @@ pub struct BuildOptions {
     pub app_name: Option<String>,
     pub runtime_so: Option<PathBuf>,
     pub mobile_adapt: bool,
+    pub specialize: bool,
     pub install: bool,
     pub run: bool,
     pub device: Option<String>,
@@ -29,6 +31,7 @@ pub struct BuildReport {
     pub output_apk: PathBuf,
     pub apk_bytes: u64,
     pub runtime_so_bytes: u64,
+    pub specialized_features: Option<Vec<String>>,
     pub elapsed_ms: u128,
 }
 
@@ -79,12 +82,40 @@ fn collect_files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+fn compile_specialized_runtime(active_caps: &[String], work_dir: &Path) -> Result<(PathBuf, Vec<String>), String> {
+    let mut feats = Vec::new();
+    for feat in ["pty", "sqlite", "keytar", "zlib"] {
+        if active_caps.iter().any(|c| c == feat) {
+            feats.push(feat.to_string());
+        }
+    }
+
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "build",
+        "--release",
+        "-p",
+        "android-rt",
+        "--target",
+        "aarch64-linux-android",
+        "--no-default-features",
+    ]);
+    if !feats.is_empty() {
+        cmd.arg("--features").arg(feats.join(","));
+    }
+    run_checked(cmd, "cargo build --specialize")?;
+
+    let built = PathBuf::from("target/aarch64-linux-android/release/libelectron2apk_rt.so");
+    if !built.is_file() {
+        return Err(format!("Specialized .so missing at {}", built.display()));
+    }
+    let copied = work_dir.join("libelectron2apk_rt.so");
+    fs::copy(&built, &copied).map_err(|e| e.to_string())?;
+    Ok((copied, feats))
+}
+
 pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, String> {
     let started = Instant::now();
-    let runtime_so = find_runtime_so(opts.runtime_so.as_deref())?;
-    let runtime_so_bytes = fs::metadata(&runtime_so)
-        .map_err(|e| format!("Failed reading {}: {e}", runtime_so.display()))?
-        .len();
     let keystore = ensure_debug_keystore(tc)?;
 
     let work_dir = std::env::temp_dir().join(format!(
@@ -104,6 +135,17 @@ pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, Str
         .map_err(|e| format!("Failed staging Electron input: {e}"))?;
 
     let manifest = staged.manifest;
+
+    let (runtime_so, specialized_features) = if opts.specialize && opts.runtime_so.is_none() {
+        let (so, feats) = compile_specialized_runtime(&manifest.compatibility.active_capabilities, &work_dir)?;
+        (so, Some(feats))
+    } else {
+        (find_runtime_so(opts.runtime_so.as_deref())?, None)
+    };
+    let runtime_so_bytes = fs::metadata(&runtime_so)
+        .map_err(|e| format!("Failed reading {}: {e}", runtime_so.display()))?
+        .len();
+
     let package_id = opts
         .package_id
         .clone()
@@ -356,6 +398,7 @@ pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, Str
         output_apk: opts.output.clone(),
         apk_bytes,
         runtime_so_bytes,
+        specialized_features,
         elapsed_ms: started.elapsed().as_millis(),
     })
 }

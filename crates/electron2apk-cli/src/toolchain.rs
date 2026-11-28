@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Toolchain {
     pub java_home: PathBuf,

@@ -3,7 +3,7 @@ pub mod asar;
 
 pub use analyzer::{
     analyze_dir, resolve_input, stage_input, AppManifest, CapabilityItem, CapabilityStatus,
-    CompatibilityReport, ElectronInputKind, StagedApp,
+    CompatibilityReport, ElectronInputKind, StagedApp, StartupViability,
 };
 pub use asar::{extract_asar, inspect_asar, pack_asar, AsarArchiveInfo, AsarEntry, AsarExtractReport};
 

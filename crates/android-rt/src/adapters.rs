@@ -20,7 +20,7 @@ fn fallback() -> &'static Mutex<FallbackStore> {
 }
 
 /// Capture the JVM and `NativeAdapters` class reference from a Java-attached JNI thread
-/// so Rust background threads (`electron-main-rs`) can invoke Android SQLite & Keystore safely.
+/// so Rust background threads (`electron-main-rs`) can invoke Android SQLite, Keystore, and SAF dialogs safely.
 pub fn init_jni_adapters(env: &mut JNIEnv) {
     if JVM.get().is_none() {
         if let Ok(vm) = env.get_java_vm() {
@@ -36,7 +36,9 @@ pub fn init_jni_adapters(env: &mut JNIEnv) {
     }
 }
 
-fn with_jni<R>(f: impl FnOnce(&mut JNIEnv, &jni::objects::JClass) -> Result<R, String>) -> Option<Result<R, String>> {
+fn with_jni<R>(
+    f: impl FnOnce(&mut JNIEnv, &jni::objects::JClass) -> Result<R, String>,
+) -> Option<Result<R, String>> {
     let vm = JVM.get()?;
     let cls_ref = ADAPTERS_CLASS.get()?;
     let mut env = match vm.attach_current_thread() {
@@ -50,6 +52,9 @@ fn with_jni<R>(f: impl FnOnce(&mut JNIEnv, &jni::objects::JClass) -> Result<R, S
 
 fn take_jstring(env: &mut JNIEnv, val: jni::objects::JValueOwned) -> Result<String, String> {
     let obj = val.l().map_err(|e| format!("JNI return type error: {e}"))?;
+    if obj.is_null() {
+        return Ok(String::new());
+    }
     let jstr = JString::from(obj);
     let s = env
         .get_string(&jstr)
@@ -59,6 +64,7 @@ fn take_jstring(env: &mut JNIEnv, val: jni::objects::JValueOwned) -> Result<Stri
     Ok(s)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn sqlite_open(db_path: &str) -> Result<i32, String> {
     if let Some(res) = with_jni(|env, cls| {
         let jpath = env.new_string(db_path).map_err(|e| e.to_string())?;
@@ -82,6 +88,12 @@ pub fn sqlite_open(db_path: &str) -> Result<i32, String> {
     Ok(id)
 }
 
+#[cfg(not(feature = "sqlite"))]
+pub fn sqlite_open(_db_path: &str) -> Result<i32, String> {
+    Err("Feature 'sqlite' was stripped at compile time via --specialize".into())
+}
+
+#[cfg(feature = "sqlite")]
 pub fn sqlite_exec(db_id: i32, sql: &str) -> Result<(), String> {
     if let Some(res) = with_jni(|env, cls| {
         let jsql = env.new_string(sql).map_err(|e| e.to_string())?;
@@ -98,7 +110,11 @@ pub fn sqlite_exec(db_id: i32, sql: &str) -> Result<(), String> {
         if v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
             Ok(())
         } else {
-            Err(v.get("error").and_then(|s| s.as_str()).unwrap_or("sqliteExec error").to_string())
+            Err(v
+                .get("error")
+                .and_then(|s| s.as_str())
+                .unwrap_or("sqliteExec error")
+                .to_string())
         }
     }) {
         return res;
@@ -111,6 +127,12 @@ pub fn sqlite_exec(db_id: i32, sql: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(feature = "sqlite"))]
+pub fn sqlite_exec(_db_id: i32, _sql: &str) -> Result<(), String> {
+    Err("Feature 'sqlite' was stripped at compile time via --specialize".into())
+}
+
+#[cfg(feature = "sqlite")]
 pub fn sqlite_run(db_id: i32, sql: &str, params_json: &str) -> Result<String, String> {
     if let Some(res) = with_jni(|env, cls| {
         let jsql = env.new_string(sql).map_err(|e| e.to_string())?;
@@ -129,7 +151,10 @@ pub fn sqlite_run(db_id: i32, sql: &str, params_json: &str) -> Result<String, St
     }
 
     let mut st = fallback().lock().map_err(|_| "lock poisoned".to_string())?;
-    let rows = st.dbs.get_mut(&db_id).ok_or_else(|| format!("Unknown db_id {db_id}"))?;
+    let rows = st
+        .dbs
+        .get_mut(&db_id)
+        .ok_or_else(|| format!("Unknown db_id {db_id}"))?;
     let params: Vec<serde_json::Value> = serde_json::from_str(params_json).unwrap_or_default();
     if sql.trim_start().to_ascii_uppercase().starts_with("INSERT") {
         let id = rows.len() as i64 + 1;
@@ -140,6 +165,12 @@ pub fn sqlite_run(db_id: i32, sql: &str, params_json: &str) -> Result<String, St
     }
 }
 
+#[cfg(not(feature = "sqlite"))]
+pub fn sqlite_run(_db_id: i32, _sql: &str, _params_json: &str) -> Result<String, String> {
+    Err("Feature 'sqlite' was stripped at compile time via --specialize".into())
+}
+
+#[cfg(feature = "sqlite")]
 pub fn sqlite_query(db_id: i32, sql: &str, params_json: &str) -> Result<String, String> {
     if let Some(res) = with_jni(|env, cls| {
         let jsql = env.new_string(sql).map_err(|e| e.to_string())?;
@@ -158,16 +189,27 @@ pub fn sqlite_query(db_id: i32, sql: &str, params_json: &str) -> Result<String, 
     }
 
     let st = fallback().lock().map_err(|_| "lock poisoned".to_string())?;
-    let rows = st.dbs.get(&db_id).ok_or_else(|| format!("Unknown db_id {db_id}"))?;
+    let rows = st
+        .dbs
+        .get(&db_id)
+        .ok_or_else(|| format!("Unknown db_id {db_id}"))?;
     let _ = sql;
     Ok(serde_json::json!({ "ok": true, "rows": rows }).to_string())
 }
 
+#[cfg(not(feature = "sqlite"))]
+pub fn sqlite_query(_db_id: i32, _sql: &str, _params_json: &str) -> Result<String, String> {
+    Err("Feature 'sqlite' was stripped at compile time via --specialize".into())
+}
+
+#[cfg(feature = "sqlite")]
 pub fn sqlite_close(db_id: i32) {
-    if let Some(_) = with_jni(|env, cls| {
+    if with_jni(|env, cls| {
         let _ = env.call_static_method(cls, "sqliteClose", "(I)V", &[JValue::Int(db_id)]);
         Ok(())
-    }) {
+    })
+    .is_some()
+    {
         return;
     }
     if let Ok(mut st) = fallback().lock() {
@@ -175,6 +217,10 @@ pub fn sqlite_close(db_id: i32) {
     }
 }
 
+#[cfg(not(feature = "sqlite"))]
+pub fn sqlite_close(_db_id: i32) {}
+
+#[cfg(feature = "keytar")]
 pub fn keytar_set(service: &str, account: &str, password: &str) -> Result<(), String> {
     if let Some(res) = with_jni(|env, cls| {
         let js = env.new_string(service).map_err(|e| e.to_string())?;
@@ -198,10 +244,17 @@ pub fn keytar_set(service: &str, account: &str, password: &str) -> Result<(), St
     }
 
     let mut st = fallback().lock().map_err(|_| "lock poisoned".to_string())?;
-    st.keytar.insert((service.to_string(), account.to_string()), password.to_string());
+    st.keytar
+        .insert((service.to_string(), account.to_string()), password.to_string());
     Ok(())
 }
 
+#[cfg(not(feature = "keytar"))]
+pub fn keytar_set(_service: &str, _account: &str, _password: &str) -> Result<(), String> {
+    Err("Feature 'keytar' was stripped at compile time via --specialize".into())
+}
+
+#[cfg(feature = "keytar")]
 pub fn keytar_get(service: &str, account: &str) -> Result<Option<String>, String> {
     if let Some(res) = with_jni(|env, cls| {
         let js = env.new_string(service).map_err(|e| e.to_string())?;
@@ -219,7 +272,11 @@ pub fn keytar_get(service: &str, account: &str) -> Result<Option<String>, String
             Ok(None)
         } else {
             let jstr = JString::from(obj);
-            let s = env.get_string(&jstr).map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+            let s = env
+                .get_string(&jstr)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .into_owned();
             Ok(Some(s))
         }
     }) {
@@ -227,9 +284,18 @@ pub fn keytar_get(service: &str, account: &str) -> Result<Option<String>, String
     }
 
     let st = fallback().lock().map_err(|_| "lock poisoned".to_string())?;
-    Ok(st.keytar.get(&(service.to_string(), account.to_string())).cloned())
+    Ok(st
+        .keytar
+        .get(&(service.to_string(), account.to_string()))
+        .cloned())
 }
 
+#[cfg(not(feature = "keytar"))]
+pub fn keytar_get(_service: &str, _account: &str) -> Result<Option<String>, String> {
+    Err("Feature 'keytar' was stripped at compile time via --specialize".into())
+}
+
+#[cfg(feature = "keytar")]
 pub fn keytar_delete(service: &str, account: &str) -> Result<bool, String> {
     if let Some(res) = with_jni(|env, cls| {
         let js = env.new_string(service).map_err(|e| e.to_string())?;
@@ -248,5 +314,80 @@ pub fn keytar_delete(service: &str, account: &str) -> Result<bool, String> {
     }
 
     let mut st = fallback().lock().map_err(|_| "lock poisoned".to_string())?;
-    Ok(st.keytar.remove(&(service.to_string(), account.to_string())).is_some())
+    Ok(st
+        .keytar
+        .remove(&(service.to_string(), account.to_string()))
+        .is_some())
+}
+
+#[cfg(not(feature = "keytar"))]
+pub fn keytar_delete(_service: &str, _account: &str) -> Result<bool, String> {
+    Err("Feature 'keytar' was stripped at compile time via --specialize".into())
+}
+
+#[cfg(feature = "keytar")]
+pub fn keytar_security_level() -> String {
+    if let Some(Ok(level)) = with_jni(|env, cls| {
+        let out = env
+            .call_static_method(cls, "keytarSecurityLevel", "()Ljava/lang/String;", &[])
+            .map_err(|e| format!("NativeAdapters.keytarSecurityLevel failed: {e}"))?;
+        take_jstring(env, out)
+    }) {
+        return level;
+    }
+    "HOST_FALLBACK".to_string()
+}
+
+#[cfg(not(feature = "keytar"))]
+pub fn keytar_security_level() -> String {
+    "DISABLED".to_string()
+}
+
+pub fn dialog_open(options_json: &str) -> Result<String, String> {
+    if let Some(res) = with_jni(|env, cls| {
+        let jopts = env.new_string(options_json).map_err(|e| e.to_string())?;
+        let out = env
+            .call_static_method(
+                cls,
+                "showOpenDialog",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&jopts)],
+            )
+            .map_err(|e| format!("NativeAdapters.showOpenDialog failed: {e}"))?;
+        take_jstring(env, out)
+    }) {
+        return res;
+    }
+    Ok(r#"{"canceled":true,"filePaths":[]}"#.to_string())
+}
+
+pub fn dialog_save(options_json: &str) -> Result<String, String> {
+    if let Some(res) = with_jni(|env, cls| {
+        let jopts = env.new_string(options_json).map_err(|e| e.to_string())?;
+        let out = env
+            .call_static_method(
+                cls,
+                "showSaveDialog",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&jopts)],
+            )
+            .map_err(|e| format!("NativeAdapters.showSaveDialog failed: {e}"))?;
+        take_jstring(env, out)
+    }) {
+        return res;
+    }
+    Ok(r#"{"canceled":true,"filePath":""}"#.to_string())
+}
+
+pub fn sync_saf_path(local_path: &str) {
+    let _ = with_jni(|env, cls| {
+        let jp = env.new_string(local_path).map_err(|e| e.to_string())?;
+        let _ = env.call_static_method(
+            cls,
+            "syncPathToSafIfMapped",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&jp)],
+        );
+        Ok(())
+    });
 }

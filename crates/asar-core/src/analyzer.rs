@@ -35,9 +35,21 @@ pub struct CapabilityItem {
     pub note: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum StartupViability {
+    Ready,
+    NeedsReview,
+    Blocked,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompatibilityReport {
     pub score_percent: u8,
+    pub dependency_coverage_pct: u8,
+    pub startup_viability: StartupViability,
+    pub blocking_reasons: Vec<String>,
+    pub api_conformance_summary: String,
+    pub functional_status: String,
     pub supported_count: usize,
     pub adapter_count: usize,
     pub unsupported_count: usize,
@@ -785,7 +797,6 @@ fn build_compatibility_report(
         }
     }
 
-    let mut unadapted_addons = 0usize;
     for addon in native_addons {
         let lower = addon.to_ascii_lowercase();
         let (status, note) = if lower.contains("pty") {
@@ -807,7 +818,6 @@ fn build_compatibility_report(
                 "Replaced automatically by Android Keystore adapter",
             )
         } else {
-            unadapted_addons += 1;
             (
                 CapabilityStatus::Unsupported,
                 "Desktop native .node binary cannot execute on Android",
@@ -835,15 +845,41 @@ fn build_compatibility_report(
         .count();
 
     let total = items.len();
-    let raw_pct = if total == 0 {
-        100
+    let dependency_coverage_pct = if total == 0 {
+        100u8
     } else {
-        (((supported_count + adapter_count) as f64 / total as f64) * 100.0).round() as i32
+        (((supported_count + adapter_count) as f64 / total as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8
     };
-    let penalized = (raw_pct - (unadapted_addons as i32 * 8)).clamp(0, 100) as u8;
+
+    let mut blocking_reasons = Vec::new();
+    for item in &items {
+        if item.category == "Native .node Binary" && item.status == CapabilityStatus::Unsupported {
+            blocking_reasons.push(format!("Unadapted native addon binary: {}", item.name));
+        }
+    }
+    let startup_viability = if !blocking_reasons.is_empty() {
+        StartupViability::Blocked
+    } else if unsupported_count > 0 {
+        for item in &items {
+            if item.status == CapabilityStatus::Unsupported {
+                blocking_reasons.push(format!("Unsupported {} ({})", item.name, item.category));
+            }
+        }
+        StartupViability::NeedsReview
+    } else {
+        StartupViability::Ready
+    };
 
     CompatibilityReport {
-        score_percent: penalized,
+        score_percent: dependency_coverage_pct,
+        dependency_coverage_pct,
+        startup_viability,
+        blocking_reasons,
+        api_conformance_summary: "Run `electron2apk conformance` to measure Node.js parity".into(),
+        functional_status: "UNVERIFIED (static analysis only — test save/open/IPC on device)"
+            .into(),
         supported_count,
         adapter_count,
         unsupported_count,
@@ -1134,7 +1170,8 @@ mod tests {
         fs::write(bad_dir.path().join("main.js"), "const { app } = require('electron');").unwrap();
         fs::write(bad_dir.path().join("native/custom.node"), b"ELF").unwrap();
         let bad_manifest = analyze_dir(bad_dir.path(), ElectronInputKind::Directory, None, 3, 300).unwrap();
-        assert!(bad_manifest.compatibility.score_percent < 70);
+        assert_eq!(bad_manifest.compatibility.startup_viability, StartupViability::Blocked);
+        assert!(bad_manifest.compatibility.dependency_coverage_pct < 70);
         assert_eq!(bad_manifest.compatibility.native_addons, vec!["native/custom.node"]);
         assert!(bad_manifest.compatibility.unsupported_count >= 3);
     }

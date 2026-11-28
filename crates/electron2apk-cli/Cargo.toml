@@ -8,6 +8,7 @@ name = "electron2apk"
 path = "src/main.rs"
 
 [dependencies]
+android-rt = { path = "../android-rt" }
 asar-core = { path = "../asar-core" }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

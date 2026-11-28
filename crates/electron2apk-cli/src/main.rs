@@ -3,10 +3,16 @@ mod templates;
 mod toolchain;
 
 use apk_builder::{build_apk, BuildOptions};
-use asar_core::{analyze_dir, inspect_asar, pack_asar, resolve_input, stage_input, CapabilityStatus};
+use asar_core::{
+    analyze_dir, inspect_asar, pack_asar, resolve_input, stage_input, CapabilityStatus,
+    StartupViability,
+};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
-use std::process;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
 use std::time::{SystemTime, UNIX_EPOCH};
 use toolchain::{find_runtime_so, Toolchain};
 
@@ -25,10 +31,19 @@ struct Cli {
 enum Commands {
     /// Verify Java, Android SDK build-tools, Rust runtime .so, and ADB devices
     Doctor,
-    /// Inspect an .asar, .dmg, .zip, .app, or Electron folder and estimate Android compatibility
+    /// Inspect an .asar, .dmg, .zip, .app, or Electron folder with 4-metric compatibility analysis
     Inspect {
         /// Path to app.asar, MyApp.dmg, MyApp.zip, MyApp.app, or unpacked Electron folder
         input: PathBuf,
+    },
+    /// Run differential conformance tests comparing host Node.js vs electron2apk (Rust + Boa)
+    Conformance {
+        /// Path to conformance JS ESM suite
+        #[arg(long, default_value = "conformance/suite.mjs")]
+        suite: PathBuf,
+        /// Markdown report output path
+        #[arg(long, default_value = "conformance/REPORT.md")]
+        report: PathBuf,
     },
     /// Pack an Electron project directory into an .asar archive
     PackAsar {
@@ -57,6 +72,9 @@ enum Commands {
         /// Disable long-press right-click mobile touch adaptation
         #[arg(long)]
         no_mobile_adapt: bool,
+        /// Compile a feature-specialized libelectron2apk_rt.so stripping unused native adapters
+        #[arg(long)]
+        specialize: bool,
         /// Install APK onto connected ADB device after building
         #[arg(long)]
         install: bool,
@@ -97,7 +115,7 @@ fn cmd_doctor() -> Result<(), String> {
     );
     match find_runtime_so(None) {
         Ok(so) => {
-            let sz = std::fs::metadata(&so).map(|m| m.len()).unwrap_or(0);
+            let sz = fs::metadata(&so).map(|m| m.len()).unwrap_or(0);
             println!("  [OK] runtime .so   : {} ({})", so.display(), fmt_bytes(sz));
         }
         Err(e) => println!("  [WARN] runtime .so : {e}"),
@@ -160,18 +178,35 @@ fn cmd_inspect(input: &PathBuf) -> Result<(), String> {
         }
     }
 
-    println!("\nCompatibility Estimate: {}%", compat.score_percent);
+    let viability_label = match compat.startup_viability {
+        StartupViability::Ready => "READY",
+        StartupViability::NeedsReview => "NEEDS_REVIEW",
+        StartupViability::Blocked => "BLOCKED",
+    };
+
+    println!("\n4-Metric Compatibility Report:");
     println!(
-        "  {} supported, {} adapter-replaced, {} unsupported/manual (estimated statically)",
-        compat.supported_count, compat.adapter_count, compat.unsupported_count
+        "  1. Dependency Coverage   : {}%  [formula: round(({} + {}) / {} * 100)]",
+        compat.dependency_coverage_pct,
+        compat.supported_count,
+        compat.adapter_count,
+        compat.supported_count + compat.adapter_count + compat.unsupported_count
     );
+    println!("  2. Startup Viability     : {viability_label}");
+    if !compat.blocking_reasons.is_empty() {
+        for r in &compat.blocking_reasons {
+            println!("       - {r}");
+        }
+    }
+    println!("  3. Core API Conformance  : {}", compat.api_conformance_summary);
+    println!("  4. Functional Status     : {}", compat.functional_status);
     println!(
-        "  Specialized Runtime Capabilities: [{}]",
+        "  Specialized Capabilities : [{}]",
         compat.active_capabilities.join(", ")
     );
 
     if !compat.items.is_empty() {
-        println!("\n  Capability Breakdown:");
+        println!("\n  Detected Capabilities ({} total):", compat.items.len());
         for item in &compat.items {
             let tag = match item.status {
                 CapabilityStatus::Supported => "SUPPORTED  ",
@@ -185,8 +220,127 @@ fn cmd_inspect(input: &PathBuf) -> Result<(), String> {
         }
     }
 
-    let _ = std::fs::remove_dir_all(&stage_dir);
+    let _ = fs::remove_dir_all(&stage_dir);
     let _ = analyze_dir;
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct ConformanceCase {
+    category: String,
+    name: String,
+    ok: bool,
+    value: serde_json::Value,
+    error_code: Option<String>,
+}
+
+fn find_node_bin() -> String {
+    for candidate in ["/opt/homebrew/bin/node", "/usr/local/bin/node"] {
+        if Path::new(candidate).is_file() {
+            return candidate.to_string();
+        }
+    }
+    "node".to_string()
+}
+
+fn cmd_conformance(suite: &Path, report_out: &Path) -> Result<(), String> {
+    if !suite.is_file() {
+        return Err(format!("Conformance suite not found: {}", suite.display()));
+    }
+    let node_bin = find_node_bin();
+    let node_ver_out = Command::new(&node_bin)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("Failed launching {node_bin}: {e}"))?;
+    let node_ver = String::from_utf8_lossy(&node_ver_out.stdout).trim().to_string();
+
+    let node_out = Command::new(&node_bin)
+        .arg(suite)
+        .output()
+        .map_err(|e| format!("Failed running {node_bin} {}: {e}", suite.display()))?;
+    if !node_out.status.success() {
+        return Err(format!(
+            "Node.js conformance run failed:\n{}",
+            String::from_utf8_lossy(&node_out.stderr)
+        ));
+    }
+    let node_cases: Vec<ConformanceCase> = serde_json::from_slice(&node_out.stdout)
+        .map_err(|e| format!("Failed parsing Node.js JSON output: {e}"))?;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "e2a-conformance-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1)
+    ));
+    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let rt_json = electron2apk_rt::run_conformance_script(suite, &tmp_dir)?;
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let rt_cases: Vec<ConformanceCase> = serde_json::from_str(&rt_json)
+        .map_err(|e| format!("Failed parsing electron2apk JSON output: {e}"))?;
+
+    let mut per_cat: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut mismatches = Vec::new();
+
+    for (n, r) in node_cases.iter().zip(rt_cases.iter()) {
+        let entry = per_cat.entry(n.category.clone()).or_insert((0, 0));
+        entry.1 += 1;
+        if n == r {
+            entry.0 += 1;
+        } else {
+            mismatches.push((n, r));
+        }
+    }
+
+    let total = node_cases.len().min(rt_cases.len());
+    let passed = total - mismatches.len();
+    let pct = if total == 0 {
+        0.0
+    } else {
+        (passed as f64 / total as f64) * 100.0
+    };
+
+    println!("electron2apk differential conformance (Node.js {node_ver} vs Rust + Boa)");
+    println!("---------------------------------------------------------------------");
+    for (cat, (p, t)) in &per_cat {
+        println!("  {:<12}: {p}/{t} passing", cat);
+    }
+    println!("  Total       : {passed}/{total} ({pct:.1}%)");
+
+    let mut md = String::new();
+    md.push_str("# `electron2apk` Differential Conformance Report\n\n");
+    md.push_str(&format!(
+        "Differential execution of [suite.mjs]({}) on host **Node.js `{node_ver}`** vs **`android-rt` (`BoaMainEngine`)**.\n\n",
+        suite.display()
+    ));
+    md.push_str(&format!("**Result:** **{passed}/{total} ({pct:.1}%) identical**\n\n"));
+    md.push_str("| Category | Passed | Total | Parity |\n| :--- | :---: | :---: | :---: |\n");
+    for (cat, (p, t)) in &per_cat {
+        let cpct = (*p as f64 / *t as f64) * 100.0;
+        md.push_str(&format!("| `{cat}` | {p} | {t} | {cpct:.1}% |\n"));
+    }
+    if !mismatches.is_empty() {
+        md.push_str("\n## Mismatches\n\n");
+        for (n, r) in &mismatches {
+            md.push_str(&format!(
+                "- `{}:{}` — Node `{:?}` vs electron2apk `{:?}`\n",
+                n.category, n.name, n, r
+            ));
+        }
+    }
+    if let Some(parent) = report_out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    fs::write(report_out, &md).map_err(|e| e.to_string())?;
+    println!("  Report      : {}", report_out.display());
+
+    if !mismatches.is_empty() {
+        return Err(format!("{}/{} conformance cases mismatched", mismatches.len(), total));
+    }
     Ok(())
 }
 
@@ -195,6 +349,7 @@ fn main() {
     let res = match cli.command {
         Commands::Doctor => cmd_doctor(),
         Commands::Inspect { input } => cmd_inspect(&input),
+        Commands::Conformance { suite, report } => cmd_conformance(&suite, &report),
         Commands::PackAsar { dir, output } => pack_asar(&dir, &output)
             .map(|info| {
                 println!(
@@ -213,6 +368,7 @@ fn main() {
             name,
             runtime_so,
             no_mobile_adapt,
+            specialize,
             install,
             run,
             device,
@@ -226,6 +382,7 @@ fn main() {
                     app_name: name,
                     runtime_so,
                     mobile_adapt: !no_mobile_adapt,
+                    specialize,
                     install,
                     run,
                     device,
@@ -235,10 +392,17 @@ fn main() {
             println!("  Package ID   : {}", report.package_id);
             println!("  App Title    : {}", report.manifest.window_title);
             println!(
-                "  Compat Score : {}% (capabilities: [{}])",
-                report.manifest.compatibility.score_percent,
+                "  Coverage     : {}% ({:?}, capabilities: [{}])",
+                report.manifest.compatibility.dependency_coverage_pct,
+                report.manifest.compatibility.startup_viability,
                 report.manifest.compatibility.active_capabilities.join(", ")
             );
+            if let Some(ref feats) = report.specialized_features {
+                println!(
+                    "  Specialized  : --no-default-features --features [{}]",
+                    feats.join(",")
+                );
+            }
             println!("  Output APK   : {}", report.output_apk.display());
             println!(
                 "  APK Size     : {} (Rust runtime .so: {})",

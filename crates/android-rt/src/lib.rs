@@ -2,6 +2,7 @@ mod adapters;
 mod bootstrap;
 mod engine;
 mod module_loader;
+#[cfg(feature = "pty")]
 mod pty;
 
 use base64::Engine as _;
@@ -12,8 +13,11 @@ use boa_engine::{
     JsNativeError, JsResult, JsValue, NativeFunction, Source,
 };
 use engine::JsMainEngine;
+#[cfg(feature = "zlib")]
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+#[cfg(feature = "zlib")]
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+#[cfg(feature = "zlib")]
 use flate2::Compression;
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jstring, JNI_FALSE, JNI_TRUE};
@@ -72,6 +76,14 @@ pub struct TelemetrySnapshot {
     pub avg_ipc_us: u64,
     pub last_ipc_us: u64,
     pub total_ipc_us: u64,
+    pub compat_gaps_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompatGap {
+    pub module: String,
+    pub symbol: String,
+    pub count: u64,
 }
 
 enum RuntimeCmd {
@@ -94,10 +106,12 @@ enum RuntimeCmd {
         channel: String,
         args_json: String,
     },
+    #[cfg(feature = "pty")]
     PtyData {
         id: u32,
         data: String,
     },
+    #[cfg(feature = "pty")]
     PtyExit {
         id: u32,
         exit_code: i32,
@@ -118,6 +132,7 @@ struct SharedBridge {
     ipc_count: AtomicU64,
     total_ipc_us: AtomicU64,
     last_ipc_us: AtomicU64,
+    compat_gaps_count: AtomicU64,
 }
 
 struct WorkerState {
@@ -133,8 +148,11 @@ struct WorkerState {
     clipboard_text: String,
     pending_ipc: HashMap<u64, mpsc::Sender<IpcResponse>>,
     timers: Vec<TimerEntry>,
+    compat_gaps: Vec<CompatGap>,
+    compat_gaps_counter: Option<Arc<AtomicU64>>,
     renderer_events: Arc<Mutex<Vec<RendererEvent>>>,
     has_renderer_events: Arc<AtomicBool>,
+    #[allow(dead_code)]
     cmd_tx: mpsc::Sender<RuntimeCmd>,
     next_req_id: u64,
     uuid_seq: u64,
@@ -199,6 +217,7 @@ fn ensure_bridge() -> &'static SharedBridge {
             ipc_count: AtomicU64::new(0),
             total_ipc_us: AtomicU64::new(0),
             last_ipc_us: AtomicU64::new(0),
+            compat_gaps_count: AtomicU64::new(0),
         }
     })
 }
@@ -222,6 +241,16 @@ fn require_cap(cap: &str) -> Result<(), String> {
             ))
         }
     })
+}
+
+fn validate_ipc_channel(channel: &str) -> Result<(), String> {
+    if channel.is_empty() || channel.len() > 256 {
+        return Err(format!("Invalid IPC channel length: {}", channel.len()));
+    }
+    if channel.chars().any(|c| c.is_control()) {
+        return Err("Invalid control character in IPC channel".into());
+    }
+    Ok(())
 }
 
 fn normalize_path(base: &Path, input: &str) -> Result<PathBuf, String> {
@@ -280,9 +309,28 @@ fn arg_str(args: &[JsValue], idx: usize, ctx: &mut Context) -> JsResult<String> 
 fn host_read_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let path_str = arg_str(args, 0, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
-    let content = fs::read_to_string(&path)
-        .map_err(|e| js_err(format!("ENOENT/IO reading {}: {e}", path.display())))?;
+    let content = fs::read_to_string(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            js_err(format!("ENOENT: no such file or directory, open '{}'", path.display()))
+        } else {
+            js_err(format!("IO error reading {}: {e}", path.display()))
+        }
+    })?;
     Ok(JsValue::from(js_string!(content)))
+}
+
+fn host_read_file_b64(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    let bytes = fs::read(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            js_err(format!("ENOENT: no such file or directory, open '{}'", path.display()))
+        } else {
+            js_err(format!("IO error reading {}: {e}", path.display()))
+        }
+    })?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(JsValue::from(js_string!(b64)))
 }
 
 fn host_write_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -293,6 +341,22 @@ fn host_write_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
         fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
     }
     fs::write(&path, content.as_bytes()).map_err(|e| js_err(e.to_string()))?;
+    adapters::sync_saf_path(&path.to_string_lossy());
+    Ok(JsValue::from(true))
+}
+
+fn host_write_file_b64(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let b64 = arg_str(args, 1, ctx)?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|e| js_err(format!("writeFileB64 decode error: {e}")))?;
+    let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
+    }
+    fs::write(&path, &bytes).map_err(|e| js_err(e.to_string()))?;
+    adapters::sync_saf_path(&path.to_string_lossy());
     Ok(JsValue::from(true))
 }
 
@@ -308,7 +372,9 @@ fn host_append_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
         .append(true)
         .open(&path)
         .map_err(|e| js_err(e.to_string()))?;
-    f.write_all(content.as_bytes()).map_err(|e| js_err(e.to_string()))?;
+    f.write_all(content.as_bytes())
+        .map_err(|e| js_err(e.to_string()))?;
+    adapters::sync_saf_path(&path.to_string_lossy());
     Ok(JsValue::from(true))
 }
 
@@ -322,10 +388,17 @@ fn host_rename(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         ))
     })
     .map_err(js_err)?;
+    if !src.exists() {
+        return Err(js_err(format!(
+            "ENOENT: no such file or directory, rename '{}'",
+            src.display()
+        )));
+    }
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
     }
     fs::rename(&src, &dst).map_err(|e| js_err(e.to_string()))?;
+    adapters::sync_saf_path(&dst.to_string_lossy());
     Ok(JsValue::from(true))
 }
 
@@ -343,6 +416,7 @@ fn host_copy_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
         fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
     }
     fs::copy(&src, &dst).map_err(|e| js_err(e.to_string()))?;
+    adapters::sync_saf_path(&dst.to_string_lossy());
     Ok(JsValue::from(true))
 }
 
@@ -354,11 +428,30 @@ fn host_exists(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
     Ok(JsValue::from(exists))
 }
 
+fn host_realpath(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    let canon = fs::canonicalize(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            js_err(format!("ENOENT: no such file or directory, lstat '{}'", path.display()))
+        } else {
+            js_err(format!("realpath error on {}: {e}", path.display()))
+        }
+    })?;
+    Ok(JsValue::from(js_string!(canon.to_string_lossy().into_owned())))
+}
+
 fn host_readdir(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let path_str = arg_str(args, 0, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
     let mut names = Vec::new();
-    for entry in fs::read_dir(&path).map_err(|e| js_err(e.to_string()))? {
+    for entry in fs::read_dir(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            js_err(format!("ENOENT: no such file or directory, scandir '{}'", path.display()))
+        } else {
+            js_err(e.to_string())
+        }
+    })? {
         let entry = entry.map_err(|e| js_err(e.to_string()))?;
         names.push(entry.file_name().to_string_lossy().into_owned());
     }
@@ -377,9 +470,15 @@ fn host_mkdir(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
 fn host_unlink(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let path_str = arg_str(args, 0, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    if !path.exists() {
+        return Err(js_err(format!(
+            "ENOENT: no such file or directory, unlink '{}'",
+            path.display()
+        )));
+    }
     if path.is_dir() {
         fs::remove_dir_all(&path).map_err(|e| js_err(e.to_string()))?;
-    } else if path.exists() {
+    } else {
         fs::remove_file(&path).map_err(|e| js_err(e.to_string()))?;
     }
     Ok(JsValue::from(true))
@@ -388,21 +487,49 @@ fn host_unlink(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
 fn host_stat(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let path_str = arg_str(args, 0, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
-    let meta = fs::metadata(&path).map_err(|e| js_err(e.to_string()))?;
+    let meta = fs::symlink_metadata(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            js_err(format!("ENOENT: no such file or directory, stat '{}'", path.display()))
+        } else {
+            js_err(e.to_string())
+        }
+    })?;
     let mtime_ms = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    let ctime_ms = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(mtime_ms);
     let json = serde_json::json!({
         "size": meta.len(),
         "mtimeMs": mtime_ms,
+        "ctimeMs": ctime_ms,
+        "atimeMs": mtime_ms,
+        "birthtimeMs": ctime_ms,
         "isFile": meta.is_file(),
         "isDirectory": meta.is_dir(),
+        "isSymbolicLink": meta.file_type().is_symlink(),
     })
     .to_string();
     Ok(JsValue::from(js_string!(json)))
+}
+
+fn host_access(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    if !path.exists() {
+        return Err(js_err(format!(
+            "ENOENT: no such file or directory, access '{}'",
+            path.display()
+        )));
+    }
+    Ok(JsValue::from(true))
 }
 
 fn host_sha256(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -451,9 +578,17 @@ fn read_proc_meminfo() -> (u64, u64) {
     let mut avail_kb = 0u64;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            total_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            avail_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
         }
     }
     (total_kb * 1024, avail_kb * 1024)
@@ -467,9 +602,17 @@ fn read_proc_self_status() -> (u64, u64) {
     let mut threads = 1u64;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
-            rss_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            rss_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("Threads:") {
-            threads = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(1);
+            threads = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1);
         }
     }
     (rss_kb, threads)
@@ -480,7 +623,9 @@ fn host_os_info(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<
     let release = fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "5.15-android".to_string());
-    let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+    let cpus = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
     let (homedir, tmpdir, app_name, app_version, app_dir, user_data, docs_dir) = with_state(|s| {
         (
             s.files_dir.to_string_lossy().into_owned(),
@@ -552,7 +697,8 @@ fn host_set_window_config(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
                         Some((p, q)) => (p, q.to_string()),
                         None => (entry, String::new()),
                     };
-                    let decoded = percent_decode(raw_path.strip_prefix("file://").unwrap_or(raw_path));
+                    let decoded =
+                        percent_decode(raw_path.strip_prefix("file://").unwrap_or(raw_path));
                     let app_prefix = format!("{}/", s.app_dir.display());
                     let clean = decoded
                         .strip_prefix(&app_prefix)
@@ -589,10 +735,15 @@ fn host_set_window_config(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
     Ok(JsValue::from(true))
 }
 
-fn host_push_renderer_event(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+fn host_push_renderer_event(
+    _: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
     let channel = arg_str(args, 0, ctx)?;
     let args_json = arg_str(args, 1, ctx)?;
-    let parsed: serde_json::Value = serde_json::from_str(&args_json).unwrap_or(serde_json::json!([]));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&args_json).unwrap_or(serde_json::json!([]));
     with_state(|s| {
         if let Ok(mut q) = s.renderer_events.lock() {
             q.push(RendererEvent {
@@ -656,6 +807,52 @@ fn host_log(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
     Ok(JsValue::undefined())
 }
 
+fn host_record_compat_gap(
+    _: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let module = arg_str(args, 0, ctx)?;
+    let symbol = arg_str(args, 1, ctx)?;
+    let (report_path, snapshot_json, is_new) = with_state(|s| {
+        let mut is_new = false;
+        if let Some(existing) = s
+            .compat_gaps
+            .iter_mut()
+            .find(|g| g.module == module && g.symbol == symbol)
+        {
+            existing.count += 1;
+        } else {
+            is_new = true;
+            s.compat_gaps.push(CompatGap {
+                module: module.clone(),
+                symbol: symbol.clone(),
+                count: 1,
+            });
+            if let Some(ref ctr) = s.compat_gaps_counter {
+                ctr.store(s.compat_gaps.len() as u64, Ordering::Relaxed);
+            }
+        }
+        let path = s.user_data_dir.join("__e2a_compat_gaps.json");
+        let payload = serde_json::json!({
+            "recordedGaps": s.compat_gaps,
+            "conformanceStub": s.compat_gaps.iter().map(|g| format!("// TODO shim {mod}.{sym}", r#mod = g.module, sym = g.symbol)).collect::<Vec<_>>(),
+        });
+        (path, serde_json::to_string_pretty(&payload).unwrap_or_default(), is_new)
+    });
+    if is_new {
+        android_log(
+            "warn",
+            &format!("[CompatGap] Missing capability accessed: {module}.{symbol}"),
+        );
+    }
+    if let Some(parent) = report_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&report_path, snapshot_json.as_bytes());
+    Ok(JsValue::from(true))
+}
+
 fn host_schedule_timer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let id = args.get_or_undefined(0).to_number(ctx)? as u64;
     let delay_ms = args.get_or_undefined(1).to_number(ctx).unwrap_or(0.0).max(0.0) as u64;
@@ -683,6 +880,7 @@ fn host_cancel_timer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
     Ok(JsValue::from(true))
 }
 
+#[cfg(feature = "zlib")]
 fn host_zlib_transform(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let mode = arg_str(args, 0, ctx)?;
     let b64_in = arg_str(args, 1, ctx)?;
@@ -729,6 +927,13 @@ fn host_zlib_transform(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
 
     let b64_out = base64::engine::general_purpose::STANDARD.encode(&out);
     Ok(JsValue::from(js_string!(b64_out)))
+}
+
+#[cfg(not(feature = "zlib"))]
+fn host_zlib_transform(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(js_err(
+        "Feature 'zlib' was stripped at compile time via --specialize",
+    ))
 }
 
 fn host_sqlite_open(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -807,6 +1012,29 @@ fn host_keytar_delete(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
     Ok(JsValue::from(deleted))
 }
 
+fn host_keytar_security_level(
+    _: &JsValue,
+    _args: &[JsValue],
+    _ctx: &mut Context,
+) -> JsResult<JsValue> {
+    require_cap("keytar").map_err(js_err)?;
+    let lvl = adapters::keytar_security_level();
+    Ok(JsValue::from(js_string!(lvl)))
+}
+
+fn host_dialog_open(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let opts_json = arg_str(args, 0, ctx)?;
+    let out_json = adapters::dialog_open(&opts_json).map_err(js_err)?;
+    Ok(JsValue::from(js_string!(out_json)))
+}
+
+fn host_dialog_save(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let opts_json = arg_str(args, 0, ctx)?;
+    let out_json = adapters::dialog_save(&opts_json).map_err(js_err)?;
+    Ok(JsValue::from(js_string!(out_json)))
+}
+
+#[cfg(feature = "pty")]
 fn host_pty_spawn(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     require_cap("pty").map_err(js_err)?;
     let shell = arg_str(args, 0, ctx)?;
@@ -856,6 +1084,14 @@ fn host_pty_spawn(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
     Ok(JsValue::from(js_string!(out)))
 }
 
+#[cfg(not(feature = "pty"))]
+fn host_pty_spawn(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(js_err(
+        "Feature 'pty' was stripped at compile time via --specialize",
+    ))
+}
+
+#[cfg(feature = "pty")]
 fn host_pty_write(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     require_cap("pty").map_err(js_err)?;
     let id = args.get_or_undefined(0).to_number(ctx)? as u32;
@@ -864,6 +1100,14 @@ fn host_pty_write(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
     Ok(JsValue::from(true))
 }
 
+#[cfg(not(feature = "pty"))]
+fn host_pty_write(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(js_err(
+        "Feature 'pty' was stripped at compile time via --specialize",
+    ))
+}
+
+#[cfg(feature = "pty")]
 fn host_pty_resize(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     require_cap("pty").map_err(js_err)?;
     let id = args.get_or_undefined(0).to_number(ctx)? as u32;
@@ -873,6 +1117,14 @@ fn host_pty_resize(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
     Ok(JsValue::from(true))
 }
 
+#[cfg(not(feature = "pty"))]
+fn host_pty_resize(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(js_err(
+        "Feature 'pty' was stripped at compile time via --specialize",
+    ))
+}
+
+#[cfg(feature = "pty")]
 fn host_pty_kill(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     require_cap("pty").map_err(js_err)?;
     let id = args.get_or_undefined(0).to_number(ctx)? as u32;
@@ -880,18 +1132,29 @@ fn host_pty_kill(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
     Ok(JsValue::from(true))
 }
 
+#[cfg(not(feature = "pty"))]
+fn host_pty_kill(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(js_err(
+        "Feature 'pty' was stripped at compile time via --specialize",
+    ))
+}
+
 fn register_host_bindings(ctx: &mut Context) -> JsResult<()> {
     let e2a = ObjectInitializer::new(ctx)
         .function(NativeFunction::from_fn_ptr(host_read_file), js_string!("readFile"), 1)
+        .function(NativeFunction::from_fn_ptr(host_read_file_b64), js_string!("readFileB64"), 1)
         .function(NativeFunction::from_fn_ptr(host_write_file), js_string!("writeFile"), 2)
+        .function(NativeFunction::from_fn_ptr(host_write_file_b64), js_string!("writeFileB64"), 2)
         .function(NativeFunction::from_fn_ptr(host_append_file), js_string!("appendFile"), 2)
         .function(NativeFunction::from_fn_ptr(host_rename), js_string!("rename"), 2)
         .function(NativeFunction::from_fn_ptr(host_copy_file), js_string!("copyFile"), 2)
         .function(NativeFunction::from_fn_ptr(host_exists), js_string!("exists"), 1)
+        .function(NativeFunction::from_fn_ptr(host_realpath), js_string!("realpath"), 1)
         .function(NativeFunction::from_fn_ptr(host_readdir), js_string!("readdir"), 1)
         .function(NativeFunction::from_fn_ptr(host_mkdir), js_string!("mkdir"), 1)
         .function(NativeFunction::from_fn_ptr(host_unlink), js_string!("unlink"), 1)
         .function(NativeFunction::from_fn_ptr(host_stat), js_string!("stat"), 1)
+        .function(NativeFunction::from_fn_ptr(host_access), js_string!("access"), 1)
         .function(NativeFunction::from_fn_ptr(host_sha256), js_string!("sha256"), 1)
         .function(NativeFunction::from_fn_ptr(host_random_uuid), js_string!("randomUuid"), 0)
         .function(NativeFunction::from_fn_ptr(host_os_info), js_string!("osInfo"), 0)
@@ -902,6 +1165,7 @@ fn register_host_bindings(ctx: &mut Context) -> JsResult<()> {
         .function(NativeFunction::from_fn_ptr(host_clipboard_write), js_string!("clipboardWrite"), 1)
         .function(NativeFunction::from_fn_ptr(host_telemetry), js_string!("telemetry"), 0)
         .function(NativeFunction::from_fn_ptr(host_log), js_string!("log"), 2)
+        .function(NativeFunction::from_fn_ptr(host_record_compat_gap), js_string!("recordCompatGap"), 2)
         .function(NativeFunction::from_fn_ptr(host_schedule_timer), js_string!("scheduleTimer"), 3)
         .function(NativeFunction::from_fn_ptr(host_cancel_timer), js_string!("cancelTimer"), 1)
         .function(NativeFunction::from_fn_ptr(host_zlib_transform), js_string!("zlibTransform"), 2)
@@ -913,6 +1177,9 @@ fn register_host_bindings(ctx: &mut Context) -> JsResult<()> {
         .function(NativeFunction::from_fn_ptr(host_keytar_set), js_string!("keytarSet"), 3)
         .function(NativeFunction::from_fn_ptr(host_keytar_get), js_string!("keytarGet"), 2)
         .function(NativeFunction::from_fn_ptr(host_keytar_delete), js_string!("keytarDelete"), 2)
+        .function(NativeFunction::from_fn_ptr(host_keytar_security_level), js_string!("keytarSecurityLevel"), 0)
+        .function(NativeFunction::from_fn_ptr(host_dialog_open), js_string!("dialogOpen"), 1)
+        .function(NativeFunction::from_fn_ptr(host_dialog_save), js_string!("dialogSave"), 1)
         .function(NativeFunction::from_fn_ptr(host_pty_spawn), js_string!("ptySpawn"), 5)
         .function(NativeFunction::from_fn_ptr(host_pty_write), js_string!("ptyWrite"), 2)
         .function(NativeFunction::from_fn_ptr(host_pty_resize), js_string!("ptyResize"), 3)
@@ -988,6 +1255,7 @@ impl JsMainEngine for BoaMainEngine {
             s.allowed_caps = allowed_caps;
             s.window_cfg = init_cfg;
             s.timers.clear();
+            s.compat_gaps.clear();
         });
 
         let loader = Rc::new(E2AModuleLoader::new(app_dir.clone()));
@@ -1015,7 +1283,11 @@ impl JsMainEngine for BoaMainEngine {
             let pkg_is_esm = fs::read_to_string(app_dir.join("package.json"))
                 .ok()
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|s| s == "module"))
+                .and_then(|v| {
+                    v.get("type")
+                        .and_then(|t| t.as_str())
+                        .map(|s| s == "module")
+                })
                 .unwrap_or(false);
 
             let main_dir = main_full
@@ -1044,13 +1316,10 @@ impl JsMainEngine for BoaMainEngine {
                 let promise = module.load_link_evaluate(&mut ctx);
                 ctx.run_jobs();
                 match promise.state() {
-                    PromiseState::Fulfilled(_) => {}
+                    PromiseState::Fulfilled(_) | PromiseState::Pending => {}
                     PromiseState::Rejected(err) => {
                         let js_err_obj = JsError::from_opaque(err);
                         return Err(format!("main.js ESM error: {js_err_obj}"));
-                    }
-                    PromiseState::Pending => {
-                        return Err("main.js ESM evaluation remained pending".into());
                     }
                 }
             } else {
@@ -1228,6 +1497,9 @@ fn run_worker_loop(
     renderer_events: Arc<Mutex<Vec<RendererEvent>>>,
     has_renderer_events: Arc<AtomicBool>,
 ) {
+    let counter = BRIDGE.get().map(|b| {
+        Arc::new(AtomicU64::new(b.compat_gaps_count.load(Ordering::Relaxed)))
+    });
     WORKER_STATE.with(|cell| {
         *cell.borrow_mut() = Some(WorkerState {
             files_dir: PathBuf::new(),
@@ -1252,6 +1524,8 @@ fn run_worker_loop(
             clipboard_text: String::new(),
             pending_ipc: HashMap::new(),
             timers: Vec::new(),
+            compat_gaps: Vec::new(),
+            compat_gaps_counter: counter,
             renderer_events: Arc::clone(&renderer_events),
             has_renderer_events: Arc::clone(&has_renderer_events),
             cmd_tx: cmd_tx.clone(),
@@ -1314,14 +1588,125 @@ fn run_worker_loop(
             RuntimeCmd::SendIpc { channel, args_json } => {
                 engine.send_ipc(channel, args_json);
             }
+            #[cfg(feature = "pty")]
             RuntimeCmd::PtyData { id, data } => {
                 engine.on_pty_data(id, data);
             }
+            #[cfg(feature = "pty")]
             RuntimeCmd::PtyExit { id, exit_code } => {
                 engine.on_pty_exit(id, exit_code);
             }
         }
     }
+}
+
+/// Run an isolated ESM differential conformance script inside `BoaMainEngine` and return its JSON results.
+pub fn run_conformance_script(script_path: &Path, work_dir: &Path) -> Result<String, String> {
+    let script_path = script_path
+        .canonicalize()
+        .map_err(|e| format!("Failed resolving conformance script {}: {e}", script_path.display()))?;
+    let work_dir = work_dir.to_path_buf();
+
+    let handle = thread::Builder::new()
+        .name("e2a-conformance".into())
+        .stack_size(12 * 1024 * 1024)
+        .spawn(move || -> Result<String, String> {
+            let files_dir = work_dir.join("files");
+            let cache_dir = work_dir.join("cache");
+            let app_dir = work_dir.join("app");
+            fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
+            fs::copy(&script_path, app_dir.join("suite.mjs")).map_err(|e| e.to_string())?;
+
+            let (dummy_tx, _dummy_rx) = mpsc::channel();
+            WORKER_STATE.with(|cell| {
+                *cell.borrow_mut() = Some(WorkerState {
+                    files_dir: files_dir.clone(),
+                    cache_dir: cache_dir.clone(),
+                    app_dir: app_dir.clone(),
+                    user_data_dir: files_dir.join("userData"),
+                    docs_dir: files_dir.join("documents"),
+                    app_name: "e2a-conformance".into(),
+                    app_version: "0.4.0".into(),
+                    allowed_caps: HashSet::new(),
+                    window_cfg: WindowConfig {
+                        ok: true,
+                        title: "conformance".into(),
+                        entry_html: String::new(),
+                        entry_query: String::new(),
+                        preload_script: None,
+                        background_color: "#000000".into(),
+                        width: 800,
+                        height: 600,
+                        error: None,
+                    },
+                    clipboard_text: String::new(),
+                    pending_ipc: HashMap::new(),
+                    timers: Vec::new(),
+                    compat_gaps: Vec::new(),
+                    compat_gaps_counter: None,
+                    renderer_events: Arc::new(Mutex::new(Vec::new())),
+                    has_renderer_events: Arc::new(AtomicBool::new(false)),
+                    cmd_tx: dummy_tx,
+                    next_req_id: 1,
+                    uuid_seq: 1,
+                });
+            });
+
+            let mut engine = BoaMainEngine::new();
+            let cfg = engine.init(
+                files_dir,
+                cache_dir,
+                app_dir,
+                "suite.mjs".into(),
+                "e2a-conformance".into(),
+                "0.4.0".into(),
+                "[]".into(),
+            );
+            if !cfg.ok {
+                return Err(cfg.error.unwrap_or_else(|| "init failed".into()));
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let due = collect_due_timers();
+                if !due.is_empty() {
+                    engine.tick_timers(due);
+                }
+
+                if let Some(ref mut ctx) = engine.ctx {
+                    let done = ctx
+                        .eval(Source::from_bytes(b"Boolean(globalThis.__conformanceDone)"))
+                        .map(|v| v.to_boolean())
+                        .unwrap_or(false);
+                    if done {
+                        let json = ctx
+                            .eval(Source::from_bytes(
+                                b"String(globalThis.__conformanceResultJson || '[]')",
+                            ))
+                            .map_err(|e| format!("Failed reading __conformanceResultJson: {e}"))?
+                            .to_string(ctx)
+                            .map_err(|e| e.to_string())?
+                            .to_std_string_escaped();
+                        return Ok(json);
+                    }
+                }
+
+                if Instant::now() >= deadline {
+                    return Err("Timed out waiting for async conformance tests to settle".into());
+                }
+
+                if let Some(wait) = next_timer_timeout() {
+                    thread::sleep(wait.min(Duration::from_millis(10)));
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        })
+        .map_err(|e| format!("Failed spawning conformance thread: {e}"))?;
+
+    handle
+        .join()
+        .map_err(|_| "Conformance thread panicked".to_string())?
 }
 
 pub fn runtime_init_with_caps(
@@ -1378,6 +1763,14 @@ pub fn runtime_init(
 }
 
 pub fn runtime_invoke_ipc(channel: String, args_json: String) -> IpcResponse {
+    if let Err(err) = validate_ipc_channel(&channel) {
+        return IpcResponse {
+            ok: false,
+            data: serde_json::Value::Null,
+            error: Some(err),
+            duration_us: 0,
+        };
+    }
     let bridge = ensure_bridge();
     let started = Instant::now();
     let (tx, rx) = mpsc::channel();
@@ -1401,6 +1794,9 @@ pub fn runtime_invoke_ipc(channel: String, args_json: String) -> IpcResponse {
 }
 
 pub fn runtime_send_ipc(channel: String, args_json: String) {
+    if validate_ipc_channel(&channel).is_err() {
+        return;
+    }
     let bridge = ensure_bridge();
     let _ = bridge.cmd_tx.send(RuntimeCmd::SendIpc { channel, args_json });
 }
@@ -1427,7 +1823,7 @@ pub fn runtime_get_telemetry() -> TelemetrySnapshot {
     let last = bridge.last_ipc_us.load(Ordering::Relaxed);
     let avg = if count > 0 { total / count } else { 0 };
     TelemetrySnapshot {
-        engine: "Rust + Boa TC39 ESM (Zero-Node)".into(),
+        engine: "Rust + Boa TC39 ESM (WebMessageChannel)".into(),
         vm_rss_kb: rss_kb,
         threads,
         uptime_ms: bridge.start_instant.elapsed().as_millis() as u64,
@@ -1435,6 +1831,7 @@ pub fn runtime_get_telemetry() -> TelemetrySnapshot {
         avg_ipc_us: avg,
         last_ipc_us: last,
         total_ipc_us: total,
+        compat_gaps_count: bridge.compat_gaps_count.load(Ordering::Relaxed),
     }
 }
 
@@ -1587,12 +1984,16 @@ mod tests {
             import zlib from 'node:zlib';
             import { DatabaseSync } from 'node:sqlite';
             import keytar from 'keytar';
+            import missingPkg from 'nonexistent-desktop-addon';
             import { count, inc } from './counter.js';
             import { readB } from './circ_a.js';
 
             const before = count;
             inc();
             const after = count;
+            if (typeof missingPkg.doThing === 'function') {
+              missingPkg.doThing();
+            }
 
             let timerFired = false;
             setTimeout(() => { timerFired = true; }, 15);
@@ -1616,6 +2017,7 @@ mod tests {
 
               await keytar.setPassword('voltpad', 'user', 's3cr3t');
               const secret = await keytar.getPassword('voltpad', 'user');
+              const secLevel = keytar.getSecurityLevel();
 
               const gz = zlib.gzipSync(Buffer.from('rust-zlib-ok', 'utf8'));
               const gunz = zlib.gunzipSync(gz).toString('utf8');
@@ -1623,6 +2025,7 @@ mod tests {
 
               const target = path.join(app.getPath('userData'), 'hello.txt');
               fs.writeFileSync(target, 'ok');
+              const gapsPath = path.join(app.getPath('userData'), '__e2a_compat_gaps.json');
 
               return {
                 liveBefore: before,
@@ -1631,10 +2034,12 @@ mod tests {
                 metaUrl: import.meta.url,
                 sqliteRows: rows.length,
                 secret,
+                secLevel,
                 gunz,
                 hexCheck,
                 timerFired,
                 fsOk: fs.readFileSync(target, 'utf8'),
+                gapsJson: fs.existsSync(gapsPath) ? fs.readFileSync(gapsPath, 'utf8') : '',
               };
             });
             "#,
@@ -1664,9 +2069,18 @@ mod tests {
         assert!(resp.data["metaUrl"].as_str().unwrap().starts_with("file://"));
         assert_eq!(resp.data["sqliteRows"], 1);
         assert_eq!(resp.data["secret"], "s3cr3t");
+        assert_eq!(resp.data["secLevel"], "HOST_FALLBACK");
         assert_eq!(resp.data["gunz"], "rust-zlib-ok");
         assert_eq!(resp.data["hexCheck"], "hi");
         assert_eq!(resp.data["timerFired"], true);
         assert_eq!(resp.data["fsOk"], "ok");
+        assert!(resp.data["gapsJson"]
+            .as_str()
+            .unwrap()
+            .contains("nonexistent-desktop-addon"));
+
+        // Verify IPC channel validation blocks empty / control-char channels
+        let bad = runtime_invoke_ipc("".into(), "[]".into());
+        assert!(!bad.ok);
     }
 }

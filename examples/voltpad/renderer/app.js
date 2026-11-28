@@ -94,17 +94,41 @@ async function runSelfTest() {
   const out = document.getElementById('bench-out');
   try {
     const res = await window.voltpad.runAdaptersSelfTest();
-    const isolated = typeof window.__e2aNative === 'undefined';
+    const tp = window.voltpad.getTransportInfo();
     out.textContent =
-      'SQLite:' + (res.sqliteRow && res.sqliteRow.v) +
-      ' | Keystore:' + res.keytarMatch +
-      ' | zlib:' + res.zlibRoundtrip + '(' + res.gzBytes + 'B)' +
-      ' | timer:' + res.realTimerFired +
-      ' | bridgeIsolated:' + isolated;
+      'IPC:' + tp.transport + '(jsIf:' + tp.jsInterfaceExposed + ')' +
+      ' | SQLite:' + (res.sqliteRow && res.sqliteRow.v) +
+      ' | Keystore:' + res.keytarMatch + '(' + res.keySecurityLevel + ')' +
+      ' | zlib:' + res.zlibRoundtrip +
+      ' | timer:' + res.realTimerFired;
   } catch (e) {
     out.textContent = 'Self-test error: ' + e.message;
   }
 }
+
+document.getElementById('btn-import-saf').onclick = async () => {
+  const out = document.getElementById('bench-out');
+  const res = await window.voltpad.importNoteSaf();
+  if (!res.canceled && res.note) {
+    selectNote(res.note);
+    await refreshNotes();
+    out.textContent = 'SAF imported: ' + res.pickedPath;
+  } else {
+    out.textContent = 'SAF import canceled';
+  }
+};
+
+document.getElementById('btn-export-saf').onclick = async () => {
+  const out = document.getElementById('bench-out');
+  const title = document.getElementById('note-title').value.trim() || 'voltpad-note';
+  const body = document.getElementById('note-body').value;
+  const res = await window.voltpad.exportNoteSaf({ title, body });
+  if (!res.canceled) {
+    out.textContent = 'SAF exported: ' + res.savedPath;
+  } else {
+    out.textContent = 'SAF export canceled';
+  }
+};
 
 document.getElementById('btn-selftest').onclick = runSelfTest;
 

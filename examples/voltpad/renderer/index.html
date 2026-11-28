@@ -44,9 +44,9 @@
 
     <section class="bench-bar">
       <button id="btn-bench" class="btn btn-primary">Run 100x Rust IPC Benchmark</button>
-      <button id="btn-selftest" class="btn btn-emerald">Run v0.3 Adapters Self-Test</button>
+      <button id="btn-selftest" class="btn btn-emerald">Run v0.4 Adapters Self-Test</button>
       <button id="btn-refresh" class="btn btn-ghost">Refresh Telemetry</button>
-      <div class="bench-result" id="bench-out">Tap benchmark or adapters self-test to verify SQLite, Keystore, zlib, PTY &amp; WebView isolation.</div>
+      <div class="bench-result" id="bench-out">Tap benchmark or adapters self-test to verify WebMessageChannel IPC, KeyInfo HW security, SQLite, zlib &amp; PTY.</div>
     </section>
 
     <section class="notes-panel">
@@ -71,7 +71,11 @@
     <section class="notes-panel">
       <div class="panel-head">
         <h2>Native FS Notes Studio</h2>
-        <button id="btn-new" class="btn btn-emerald">+ New Note</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btn-import-saf" class="btn btn-ghost">Import SAF</button>
+          <button id="btn-export-saf" class="btn btn-ghost">Export SAF</button>
+          <button id="btn-new" class="btn btn-emerald">+ New Note</button>
+        </div>
       </div>
 
       <div class="editor-box">

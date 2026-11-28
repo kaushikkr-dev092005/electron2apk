@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -97,12 +97,14 @@ ipcMain.handle('adapters:selftest', async () => {
   const dbPath = path.join(app.getPath('userData'), 'voltpad.db');
   const db = new DatabaseSync(dbPath);
   db.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
-  db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run('engine', 'electron2apk-v0.3');
+  db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run('engine', 'electron2apk-v0.4');
   const rows = db.prepare('SELECT k, v FROM kv WHERE k = ?').all('engine');
   db.close();
 
   await keytar.setPassword('dev.kirowin.voltpad', 'keystore-check', 'aes256-gcm-android');
   const secret = await keytar.getPassword('dev.kirowin.voltpad', 'keystore-check');
+  const keySecurityLevel =
+    typeof keytar.getSecurityLevel === 'function' ? keytar.getSecurityLevel() : 'UNKNOWN';
 
   const rawBuf = Buffer.from('electron2apk-zlib-ok', 'utf8');
   const gz = zlib.gzipSync(rawBuf);
@@ -112,10 +114,43 @@ ipcMain.handle('adapters:selftest', async () => {
     esmUrl: import.meta.url,
     sqliteRow: rows[0] || null,
     keytarMatch: secret === 'aes256-gcm-android',
+    keySecurityLevel,
     zlibRoundtrip: gunz === 'electron2apk-zlib-ok',
     gzBytes: gz.length,
     realTimerFired: timerReady,
   };
+});
+
+ipcMain.handle('notes:importSaf', async () => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: 'Import Markdown or Text File',
+    filters: [{ name: 'Notes', extensions: ['md', 'txt', 'json', 'drawio'] }],
+  });
+  if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+    return { canceled: true };
+  }
+  const picked = res.filePaths[0];
+  const body = fs.readFileSync(picked, 'utf8');
+  const title = path.basename(picked);
+  const id = crypto.randomUUID();
+  const sha256 = crypto.createHash('sha256').update(body).digest('hex');
+  const note = { id, title, body, sha256, updatedAt: new Date().toISOString() };
+  fs.writeFileSync(path.join(notesDir(), id + '.json'), JSON.stringify(note));
+  return { canceled: false, note, pickedPath: picked };
+});
+
+ipcMain.handle('notes:exportSaf', async (_event, payload) => {
+  const title = (payload && payload.title ? String(payload.title) : 'voltpad-note')
+    .replace(/[^a-zA-Z0-9._-]/g, '_');
+  const res = await dialog.showSaveDialog(mainWindow, {
+    defaultPath: title + '.md',
+    filters: [{ name: 'Markdown', extensions: ['md'] }],
+  });
+  if (res.canceled || !res.filePath) {
+    return { canceled: true };
+  }
+  fs.writeFileSync(res.filePath, String((payload && payload.body) || ''), 'utf8');
+  return { canceled: false, savedPath: res.filePath };
 });
 
 ipcMain.handle('notes:list', async () => {

@@ -10,6 +10,18 @@ pub const JS_BOOTSTRAP: &str = r#"
     debug: (...args) => __e2a.log('info', args.map(String).join(' ')),
   };
 
+  function wrapHostError(err) {
+    if (err instanceof Error) {
+      if (!err.code && err.message && err.message.startsWith('ENOENT')) {
+        err.code = 'ENOENT';
+      }
+      return err;
+    }
+    const e = new Error(String(err));
+    if (e.message.startsWith('ENOENT')) e.code = 'ENOENT';
+    return e;
+  }
+
   class EventEmitter {
     constructor() { this._ev = new Map(); }
     on(name, fn) {
@@ -138,8 +150,10 @@ pub const JS_BOOTSTRAP: &str = r#"
     for (let i = 0; i < clean.length; i += 4) {
       const c0 = B64_ALPHA.indexOf(clean[i]);
       const c1 = B64_ALPHA.indexOf(clean[i + 1]);
-      const c2 = clean[i + 2] === '=' ? -1 : B64_ALPHA.indexOf(clean[i + 2]);
-      const c3 = clean[i + 3] === '=' ? -1 : B64_ALPHA.indexOf(clean[i + 3]);
+      const ch2 = clean[i + 2];
+      const ch3 = clean[i + 3];
+      const c2 = (!ch2 || ch2 === '=') ? -1 : B64_ALPHA.indexOf(ch2);
+      const c3 = (!ch3 || ch3 === '=') ? -1 : B64_ALPHA.indexOf(ch3);
       if (c0 < 0 || c1 < 0) break;
       out.push((c0 << 2) | (c1 >> 4));
       if (c2 >= 0) out.push(((c1 & 15) << 4) | (c2 >> 2));
@@ -204,10 +218,18 @@ pub const JS_BOOTSTRAP: &str = r#"
     }
     static alloc(n, fill = 0) {
       const b = new E2ABuffer(Number(n) || 0);
-      if (fill) b.fill(Number(fill) & 0xff);
+      if (fill !== undefined && fill !== 0) {
+        if (typeof fill === 'number') b.fill(fill & 0xff);
+        else {
+          const pat = E2ABuffer.from(fill);
+          if (pat.length > 0) {
+            for (let i = 0; i < b.length; i++) b[i] = pat[i % pat.length];
+          }
+        }
+      }
       return b;
     }
-    static isBuffer(x) { return x instanceof Uint8Array; }
+    static isBuffer(x) { return x instanceof E2ABuffer || x instanceof Uint8Array; }
     static concat(list) {
       let total = 0;
       for (const item of list) total += item.length;
@@ -218,6 +240,13 @@ pub const JS_BOOTSTRAP: &str = r#"
         off += item.length;
       }
       return out;
+    }
+    equals(other) {
+      if (!(other instanceof Uint8Array) || this.length !== other.length) return false;
+      for (let i = 0; i < this.length; i++) {
+        if (this[i] !== other[i]) return false;
+      }
+      return true;
     }
     toString(enc = 'utf8', start = 0, end = this.length) {
       const view = this.subarray(start, end);
@@ -242,6 +271,21 @@ pub const JS_BOOTSTRAP: &str = r#"
     }
   }
   globalThis.Buffer = E2ABuffer;
+
+  if (typeof globalThis.TextDecoder === 'undefined') {
+    globalThis.TextDecoder = class {
+      decode(bytes) {
+        return bytes instanceof Uint8Array ? utf8Decode(bytes) : '';
+      }
+    };
+  }
+  if (typeof globalThis.TextEncoder === 'undefined') {
+    globalThis.TextEncoder = class {
+      encode(str) {
+        return utf8Encode(String(str ?? ''));
+      }
+    };
+  }
 
   const pathMod = {
     sep: '/',
@@ -278,14 +322,18 @@ pub const JS_BOOTSTRAP: &str = r#"
     },
     dirname: (p) => {
       const s = String(p);
-      const idx = s.lastIndexOf('/');
-      if (idx <= 0) return idx === 0 ? '/' : '.';
-      return s.slice(0, idx);
+      if (s === '/') return '/';
+      const trimmed = s.length > 1 && s.endsWith('/') ? s.slice(0, -1) : s;
+      const idx = trimmed.lastIndexOf('/');
+      if (idx < 0) return '.';
+      if (idx === 0) return '/';
+      return trimmed.slice(0, idx);
     },
     basename: (p, ext) => {
       const s = String(p);
-      const base = s.slice(s.lastIndexOf('/') + 1);
-      return ext && base.endsWith(ext) ? base.slice(0, base.length - ext.length) : base;
+      const trimmed = s.length > 1 && s.endsWith('/') ? s.slice(0, -1) : s;
+      const base = trimmed.slice(trimmed.lastIndexOf('/') + 1);
+      return ext && base.endsWith(ext) && base.length > ext.length ? base.slice(0, base.length - ext.length) : base;
     },
     extname: (p) => {
       const base = pathMod.basename(p);
@@ -299,20 +347,136 @@ pub const JS_BOOTSTRAP: &str = r#"
   };
   pathMod.posix = pathMod;
 
+  function makeStats(raw) {
+    return {
+      size: raw.size,
+      mtimeMs: raw.mtimeMs,
+      ctimeMs: raw.ctimeMs,
+      atimeMs: raw.atimeMs,
+      birthtimeMs: raw.birthtimeMs,
+      isFile: () => Boolean(raw.isFile),
+      isDirectory: () => Boolean(raw.isDirectory),
+      isSymbolicLink: () => Boolean(raw.isSymbolicLink),
+    };
+  }
+
+  function encodeForWrite(data, enc) {
+    if (data instanceof Uint8Array) {
+      return { isB64: true, payload: bytesToBase64(data) };
+    }
+    const e = enc ? String(enc).toLowerCase() : 'utf8';
+    if (e === 'base64') {
+      return { isB64: true, payload: bytesToBase64(base64ToBytes(String(data ?? ''))) };
+    }
+    if (e === 'hex') {
+      return { isB64: true, payload: bytesToBase64(E2ABuffer.from(String(data ?? ''), 'hex')) };
+    }
+    return { isB64: false, payload: String(data ?? '') };
+  }
+
+  function decodeAfterRead(p, opt) {
+    const enc = typeof opt === 'string' ? opt : (opt && opt.encoding ? String(opt.encoding) : null);
+    const b64 = __e2a.readFileB64(String(p));
+    const buf = E2ABuffer.from(b64, 'base64');
+    if (!enc) return buf;
+    return buf.toString(enc);
+  }
+
+  let nextFd = 10;
+  class E2AFileHandle {
+    constructor(filePath) {
+      this.fd = nextFd++;
+      this._path = String(filePath);
+    }
+    async readFile(opt) {
+      try {
+        return decodeAfterRead(this._path, opt);
+      } catch (e) { throw wrapHostError(e); }
+    }
+    async writeFile(data, opt) {
+      try {
+        const enc = typeof opt === 'string' ? opt : (opt && opt.encoding ? opt.encoding : undefined);
+        const w = encodeForWrite(data, enc);
+        if (w.isB64) __e2a.writeFileB64(this._path, w.payload);
+        else __e2a.writeFile(this._path, w.payload);
+      } catch (e) { throw wrapHostError(e); }
+    }
+    async sync() {}
+    async datasync() {}
+    async stat() {
+      try { return makeStats(JSON.parse(__e2a.stat(this._path))); }
+      catch (e) { throw wrapHostError(e); }
+    }
+    async close() {}
+  }
+
   const fsPromises = {
-    readFile: async (p) => __e2a.readFile(String(p)),
-    writeFile: async (p, data) => __e2a.writeFile(String(p), String(data)),
-    appendFile: async (p, data) => __e2a.appendFile(String(p), String(data)),
-    readdir: async (p) => JSON.parse(__e2a.readdir(String(p))),
-    mkdir: async (p) => __e2a.mkdir(String(p)),
-    unlink: async (p) => __e2a.unlink(String(p)),
-    rename: async (a, b) => __e2a.rename(String(a), String(b)),
-    copyFile: async (a, b) => __e2a.copyFile(String(a), String(b)),
-    stat: async (p) => JSON.parse(__e2a.stat(String(p))),
-    lstat: async (p) => JSON.parse(__e2a.stat(String(p))),
+    readFile: async (pOrHandle, opt) => {
+      try {
+        if (pOrHandle && typeof pOrHandle === 'object' && pOrHandle._path) {
+          return await pOrHandle.readFile(opt);
+        }
+        return decodeAfterRead(String(pOrHandle), opt);
+      } catch (e) { throw wrapHostError(e); }
+    },
+    writeFile: async (pOrHandle, data, opt) => {
+      try {
+        if (pOrHandle && typeof pOrHandle === 'object' && pOrHandle._path) {
+          return await pOrHandle.writeFile(data, opt);
+        }
+        const enc = typeof opt === 'string' ? opt : (opt && opt.encoding ? opt.encoding : undefined);
+        const w = encodeForWrite(data, enc);
+        if (w.isB64) __e2a.writeFileB64(String(pOrHandle), w.payload);
+        else __e2a.writeFile(String(pOrHandle), w.payload);
+      } catch (e) { throw wrapHostError(e); }
+    },
+    appendFile: async (p, data) => {
+      try { return __e2a.appendFile(String(p), String(data)); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    readdir: async (p) => {
+      try { return JSON.parse(__e2a.readdir(String(p))); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    mkdir: async (p) => {
+      try { return __e2a.mkdir(String(p)); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    unlink: async (p) => {
+      try { return __e2a.unlink(String(p)); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    rename: async (a, b) => {
+      try { return __e2a.rename(String(a), String(b)); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    copyFile: async (a, b) => {
+      try { return __e2a.copyFile(String(a), String(b)); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    stat: async (p) => {
+      try { return makeStats(JSON.parse(__e2a.stat(String(p)))); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    lstat: async (p) => {
+      try { return makeStats(JSON.parse(__e2a.stat(String(p)))); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    realpath: async (p) => {
+      try { return __e2a.realpath(String(p)); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    access: async (p) => {
+      try { __e2a.access(String(p)); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    open: async (p, _flags) => new E2AFileHandle(String(p)),
   };
 
-  const realpathSync = (p) => pathMod.resolve(String(p));
+  const realpathSync = (p) => {
+    try { return __e2a.realpath(String(p)); }
+    catch (e) { throw wrapHostError(e); }
+  };
   realpathSync.native = realpathSync;
 
   const fsMod = {
@@ -331,18 +495,68 @@ pub const JS_BOOTSTRAP: &str = r#"
       W_OK: 2,
       X_OK: 1,
     },
-    readFileSync: (p) => __e2a.readFile(String(p)),
-    writeFileSync: (p, data) => __e2a.writeFile(String(p), String(data)),
-    appendFileSync: (p, data) => __e2a.appendFile(String(p), String(data)),
+    readFileSync: (p, opt) => {
+      try { return decodeAfterRead(String(p), opt); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    writeFileSync: (p, data, opt) => {
+      try {
+        const enc = typeof opt === 'string' ? opt : (opt && opt.encoding ? opt.encoding : undefined);
+        const w = encodeForWrite(data, enc);
+        if (w.isB64) __e2a.writeFileB64(String(p), w.payload);
+        else __e2a.writeFile(String(p), w.payload);
+      } catch (e) { throw wrapHostError(e); }
+    },
+    appendFileSync: (p, data) => {
+      try { return __e2a.appendFile(String(p), String(data)); }
+      catch (e) { throw wrapHostError(e); }
+    },
     existsSync: (p) => __e2a.exists(String(p)),
-    readdirSync: (p) => JSON.parse(__e2a.readdir(String(p))),
-    mkdirSync: (p) => __e2a.mkdir(String(p)),
-    unlinkSync: (p) => __e2a.unlink(String(p)),
-    rmSync: (p) => __e2a.unlink(String(p)),
-    renameSync: (a, b) => __e2a.rename(String(a), String(b)),
-    copyFileSync: (a, b) => __e2a.copyFile(String(a), String(b)),
-    statSync: (p) => JSON.parse(__e2a.stat(String(p))),
-    lstatSync: (p) => JSON.parse(__e2a.stat(String(p))),
+    readdirSync: (p) => {
+      try { return JSON.parse(__e2a.readdir(String(p))); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    mkdirSync: (p) => {
+      try { return __e2a.mkdir(String(p)); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    unlinkSync: (p) => {
+      try { return __e2a.unlink(String(p)); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    unlink: (p, cb) => {
+      Promise.resolve().then(() => {
+        try { __e2a.unlink(String(p)); if (cb) cb(null); }
+        catch (e) { if (cb) cb(wrapHostError(e)); }
+      });
+    },
+    rmSync: (p, opts) => {
+      try { return __e2a.unlink(String(p)); }
+      catch (e) {
+        if (opts && opts.force && e && e.message && e.message.startsWith('ENOENT')) return;
+        throw wrapHostError(e);
+      }
+    },
+    renameSync: (a, b) => {
+      try { return __e2a.rename(String(a), String(b)); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    copyFileSync: (a, b) => {
+      try { return __e2a.copyFile(String(a), String(b)); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    statSync: (p) => {
+      try { return makeStats(JSON.parse(__e2a.stat(String(p)))); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    lstatSync: (p) => {
+      try { return makeStats(JSON.parse(__e2a.stat(String(p)))); }
+      catch (e) { throw wrapHostError(e); }
+    },
+    accessSync: (p) => {
+      try { __e2a.access(String(p)); }
+      catch (e) { throw wrapHostError(e); }
+    },
     realpathSync,
     watchFile: () => {},
     unwatchFile: () => {},
@@ -369,7 +583,7 @@ pub const JS_BOOTSTRAP: &str = r#"
       let buf = '';
       return {
         update(chunk) {
-          buf += String(chunk);
+          buf += (chunk instanceof Uint8Array) ? chunk.toString('utf8') : String(chunk);
           return this;
         },
         digest(_enc) {
@@ -381,7 +595,7 @@ pub const JS_BOOTSTRAP: &str = r#"
 
   const urlMod = {
     fileURLToPath: (u) => {
-      const s = String(u);
+      const s = typeof u === 'string' ? u : (u && u.href ? String(u.href) : String(u));
       return decodeURIComponent(s.replace(/^file:\/\//, ''));
     },
     pathToFileURL: (p) => {
@@ -390,8 +604,11 @@ pub const JS_BOOTSTRAP: &str = r#"
     },
     format: (obj) => {
       if (typeof obj === 'string') return obj;
-      const proto = obj.protocol || 'file:';
-      const slashes = obj.slashes ? '//' : '';
+      const proto = obj.protocol ? (String(obj.protocol).endsWith(':') ? String(obj.protocol) : String(obj.protocol) + ':') : '';
+      const slashes = (obj.slashes && proto) ? '//' : '';
+      const host = obj.host || obj.hostname || '';
+      let p = String(obj.pathname || '');
+      if (slashes && !host && p && !p.startsWith('/')) p = '/' + p;
       let q = '';
       if (obj.query && typeof obj.query === 'object') {
         const parts = Object.entries(obj.query).map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(String(v)));
@@ -399,7 +616,7 @@ pub const JS_BOOTSTRAP: &str = r#"
       } else if (obj.search) {
         q = String(obj.search);
       }
-      return proto + slashes + (obj.pathname || '') + q;
+      return proto + slashes + host + p + q;
     },
     parse: (s) => ({ href: String(s), pathname: String(s).split('?')[0] }),
   };
@@ -536,6 +753,7 @@ pub const JS_BOOTSTRAP: &str = r#"
       __e2a.keytarGet(String(service), String(account)),
     deletePassword: async (service, account) =>
       __e2a.keytarDelete(String(service), String(account)),
+    getSecurityLevel: () => __e2a.keytarSecurityLevel(),
   };
 
   // Common Electron ecosystem shims
@@ -748,6 +966,14 @@ pub const JS_BOOTSTRAP: &str = r#"
     };
   };
 
+  function parseDialogArgs(winOrOpts, maybeOpts) {
+    if (maybeOpts !== undefined) return maybeOpts || {};
+    if (winOrOpts && typeof winOrOpts === 'object' && typeof winOrOpts.loadURL !== 'function') {
+      return winOrOpts;
+    }
+    return {};
+  }
+
   const electronMod = {
     app,
     BrowserWindow,
@@ -765,8 +991,14 @@ pub const JS_BOOTSTRAP: &str = r#"
     },
     dialog: {
       showMessageBox: async () => ({ response: 0 }),
-      showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
-      showSaveDialog: async () => ({ canceled: true, filePath: '' }),
+      showOpenDialog: async (winOrOpts, maybeOpts) => {
+        const opts = parseDialogArgs(winOrOpts, maybeOpts);
+        return JSON.parse(__e2a.dialogOpen(JSON.stringify(opts)));
+      },
+      showSaveDialog: async (winOrOpts, maybeOpts) => {
+        const opts = parseDialogArgs(winOrOpts, maybeOpts);
+        return JSON.parse(__e2a.dialogSave(JSON.stringify(opts)));
+      },
     },
     Menu: {
       setApplicationMenu: () => {},
@@ -842,6 +1074,9 @@ pub const JS_BOOTSTRAP: &str = r#"
 
   globalThis.__e2aRuntimeTelemetry = () => JSON.parse(__e2a.telemetry());
 
+  EventEmitter.EventEmitter = EventEmitter;
+  EventEmitter.default = EventEmitter;
+
   const moduleCache = {
     electron: electronMod,
     fs: fsMod,
@@ -854,8 +1089,8 @@ pub const JS_BOOTSTRAP: &str = r#"
     'node:os': osMod,
     crypto: cryptoMod,
     'node:crypto': cryptoMod,
-    events: { EventEmitter, default: EventEmitter },
-    'node:events': { EventEmitter, default: EventEmitter },
+    events: EventEmitter,
+    'node:events': EventEmitter,
     url: urlMod,
     'node:url': urlMod,
     util: utilMod,
@@ -897,6 +1132,24 @@ pub const JS_BOOTSTRAP: &str = r#"
     return subMod.exports;
   };
 
+  function makeMissingModuleStub(modName) {
+    __e2a.recordCompatGap(modName, '<import>');
+    const fnStub = function () {
+      __e2a.recordCompatGap(modName, '<call>');
+      return stub;
+    };
+    const stub = new Proxy(fnStub, {
+      get: (_t, prop) => {
+        const key = String(prop);
+        if (key === '__esModule') return false;
+        if (key === 'then') return undefined;
+        __e2a.recordCompatGap(modName, key);
+        return stub;
+      },
+    });
+    return stub;
+  }
+
   globalThis.__e2aMakeRequire = (baseDir) => {
     const localRequire = (id) => {
       const key = String(id);
@@ -923,11 +1176,7 @@ pub const JS_BOOTSTRAP: &str = r#"
       }
 
       if (!isRel) {
-        __e2a.log('warn', 'Using stub for missing external module: ' + key);
-        const stub = new Proxy(function () { return stub; }, {
-          get: (_t, prop) => (prop === '__esModule' ? false : stub),
-        });
-        return stub;
+        return makeMissingModuleStub(key);
       }
 
       throw new Error("Module not found in electron2apk Rust runtime: '" + key + "' (from " + baseDir + ")");
