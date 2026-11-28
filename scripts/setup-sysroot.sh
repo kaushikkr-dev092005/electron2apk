@@ -76,19 +76,22 @@ else
     exit 1
   fi
 
-  ADB_ARGS=()
-  if [ -n "${ANDROID_SERIAL:-}" ]; then
-    ADB_ARGS=(-s "$ANDROID_SERIAL")
-  fi
+  run_adb() {
+    if [ -n "${ANDROID_SERIAL:-}" ]; then
+      "$ADB_BIN" -s "$ANDROID_SERIAL" "$@"
+    else
+      "$ADB_BIN" "$@"
+    fi
+  }
 
-  if ! "$ADB_BIN" "${ADB_ARGS[@]}" get-state >/dev/null 2>&1; then
+  if ! run_adb get-state >/dev/null 2>&1; then
     echo "Error: no single ready Android device reachable via adb (and no ANDROID_NDK_HOME found)." >&2
     echo "Connect an arm64-v8a Android device via adb (or set ANDROID_SERIAL / ANDROID_NDK_HOME) and re-run ./scripts/setup-sysroot.sh." >&2
     "$ADB_BIN" devices -l >&2 || true
     exit 1
   fi
 
-  ABI="$("$ADB_BIN" "${ADB_ARGS[@]}" shell getprop ro.product.cpu.abi | tr -d '\r\n')"
+  ABI="$(run_adb shell getprop ro.product.cpu.abi | tr -d '\r\n')"
   if [[ "$ABI" != arm64-v8a* ]]; then
     echo "Error: connected adb device ABI is '$ABI'; expected 'arm64-v8a'." >&2
     exit 1
@@ -96,7 +99,7 @@ else
 
   echo "Pulling arm64-v8a Bionic shared libraries via adb (ABI=$ABI)..."
   for lib in "${NEEDED_LIBS[@]}"; do
-    "$ADB_BIN" "${ADB_ARGS[@]}" pull "/system/lib64/$lib" "$STAGE_DIR/$lib"
+    run_adb pull "/system/lib64/$lib" "$STAGE_DIR/$lib"
     if [ ! -s "$STAGE_DIR/$lib" ]; then
       echo "Error: failed pulling /system/lib64/$lib from device" >&2
       exit 1
