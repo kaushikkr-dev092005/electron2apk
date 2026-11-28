@@ -4,6 +4,8 @@
 
 **`electron2apk`** (`v0.4.0`) is a Rust-powered Electron compatibility runtime and zero-Gradle Android APK compiler that runs compatible desktop Electron applications (`.asar`, macOS `.dmg`, `.zip`, `.app`, or unpacked directories) on `arm64-v8a` Android devices without bundling Node.js, Chromium, or `proot`/VMs.
 
+> **Supported Build Host & Target (`v0.4.0`):** Apple Silicon macOS host targeting `arm64-v8a` Android devices (verified on Android 15).
+
 ---
 
 ## Architecture (`v0.4.0`)
@@ -24,15 +26,15 @@ Instead of shipping ~180 MB of Chromium and ~80 MB of Node.js/V8 inside every AP
    - All `ipcRenderer` / `ipcMain` traffic travels over `WebView.createWebMessageChannel()` transferred exclusively to `https://appassets.electron2apk.local` (`ev.source === null` + per-launch random handshake secret + capture-phase listener).
    - Injects strict HTTP security headers (`Content-Security-Policy` with `form-action 'none'; object-src 'none'; base-uri 'self'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: no-referrer`) in `shouldInterceptRequest`.
 2. **Differential Conformance Engine (`electron2apk conformance`)**:
-   - Executes [conformance/suite.mjs](file:///Users/beingthepraveen/Dev/projects/kirowin/conformance/suite.mjs) identically on host **Node.js `v26.3.0`** and **`android-rt` (`BoaMainEngine`)**, comparing every return value, binary output, error `.code`, and async ordering vector (`46/46`, **`100.0%`** parity in [conformance/REPORT.md](file:///Users/beingthepraveen/Dev/projects/kirowin/conformance/REPORT.md)).
+   - Executes [conformance/suite.mjs](conformance/suite.mjs) identically on host **Node.js `v26.3.0`** and **`android-rt` (`BoaMainEngine`)**, comparing every return value, binary output, error `.code`, and async ordering vector (`46/46`, **`100.0%`** parity in [conformance/REPORT.md](conformance/REPORT.md)).
 3. **Hardware Keystore Verification (`KeyInfo.getSecurityLevel()`)**:
    - `keytar.getSecurityLevel()` queries `SecretKeyFactory` / `KeyInfo` on Android rather than assuming hardware backing — verified live on iQOO `I2301` (MediaTek Dimensity 7200, Android 15) as **`TRUSTED_ENVIRONMENT`**.
 4. **4-Metric Compatibility Analyzer, Gap Recorder & `--specialize` Builds**:
    - `electron2apk inspect` separates **Dependency Coverage %** (`round((supported + adapter) / total * 100)`), **Startup Viability** (`READY` / `NEEDS_REVIEW` / `BLOCKED`), **Core API Conformance**, and **Functional Status**.
    - Missing external modules/APIs are recorded in `<userData>/__e2a_compat_gaps.json` instead of silent no-ops.
-   - `electron2apk build --specialize` compiles `libelectron2apk_rt.so` with Cargo `--no-default-features --features <needed>`, stripping unused `pty` / `sqlite` / `keytar` / `zlib` Rust code.
+   - `electron2apk build --specialize` compiles `libelectron2apk_rt.so` with Cargo `--no-default-features --features <needed>`, stripping unused `pty` / `sqlite` / `keytar` / `zlib` Rust code into isolated `<target-dir>/specialized/<features>` directories.
 5. **Native Android Storage Access Framework File Picker**:
-   - `dialog.showOpenDialog` and `dialog.showSaveDialog` launch Android's `Intent.ACTION_OPEN_DOCUMENT` and `Intent.ACTION_CREATE_DOCUMENT`, mapping sandboxed mirrors in `filesDir/documents/` back to persistent SAF `content://` URIs across `fs.writeFile` / `fsPromises.open` / `fs.rename`.
+   - `dialog.showOpenDialog` and `dialog.showSaveDialog` launch Android's `Intent.ACTION_OPEN_DOCUMENT` and `Intent.ACTION_CREATE_DOCUMENT`, mapping sandboxed mirrors in `filesDir/documents/` back to persistent SAF `content://` URIs with mandatory truncation (`ftruncate` + `fsync`) and end-to-end `EIO` write-failure propagation across `fs.writeFile` / `fsPromises.open` / `fs.rename` (verified on both growing and shrinking Draw.io saves).
 
 ---
 
@@ -81,6 +83,6 @@ cargo build --release -p electron2apk-cli
 | Target App | Input Size | 4-Metric `inspect` | Specialization | Output APK | Key Observations |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **VoltPad v0.4** (ESM + `node-pty` + `node:sqlite` + `keytar` + `zlib` + SAF) | `24.4 KB` `.asar` | `100%` coverage · `READY` | Full features (`4.13 MB` `.so`) | **`4.17 MB`** | `WebMessageChannel`, `jsIf: false`, `KeyInfo: TRUSTED_ENVIRONMENT`, live `/dev/ptmx` `sh` |
-| **Official Draw.io Desktop v32.7.4** | `378.59 MB` `.app` (`65.41 MB` extracted) | `93%` coverage (`18+8/28`) · `NEEDS_REVIEW` | `--features [zlib]` (`4.10 MB` `.so`) | **`32.79 MB`** | Full main-process boot (`src/main/electron.js`) + `WebMessageChannel` + strict CSP |
+| **Official Draw.io Desktop v32.7.4** | `378.59 MB` `.app` (`65.41 MB` extracted) | `93%` coverage (`18+8/28`) · `NEEDS_REVIEW` | `--features [zlib]` (`4.10 MB` `.so`) | **`32.79 MB`** | Full main-process boot (`src/main/electron.js`), `WebMessageChannel` + strict CSP, and verified Android SAF open → edit → save (grow & shrink) → force-stop → reopen persistence |
 
-See [docs/ARCHITECTURE.md](file:///Users/beingthepraveen/Dev/projects/kirowin/docs/ARCHITECTURE.md), [docs/REPRODUCING_DRAWIO.md](file:///Users/beingthepraveen/Dev/projects/kirowin/docs/REPRODUCING_DRAWIO.md), and [conformance/REPORT.md](file:///Users/beingthepraveen/Dev/projects/kirowin/conformance/REPORT.md) for full reproduction steps and details.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/REPRODUCING_DRAWIO.md](docs/REPRODUCING_DRAWIO.md), and [conformance/REPORT.md](conformance/REPORT.md) for full reproduction steps and details.

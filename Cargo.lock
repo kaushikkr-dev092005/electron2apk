@@ -16,7 +16,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "android-rt"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "boa_engine",
@@ -96,7 +96,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "asar-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -466,7 +466,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "electron2apk-cli"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "android-rt",
  "asar-core",

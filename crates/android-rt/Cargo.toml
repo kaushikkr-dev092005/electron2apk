@@ -1,7 +1,10 @@
 [package]
 name = "android-rt"
-version = "0.2.0"
-edition = "2021"
+description = "Rust + Boa ES2023 Electron compatibility runtime for Android arm64-v8a"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "electron2apk_rt"

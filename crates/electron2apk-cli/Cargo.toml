@@ -1,7 +1,10 @@
 [package]
 name = "electron2apk-cli"
-version = "0.1.0"
-edition = "2021"
+description = "Zero-Gradle Electron-to-Android arm64 APK compiler and differential conformance runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "electron2apk"

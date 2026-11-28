@@ -43,11 +43,11 @@ flowchart LR
 
 `crates/android-rt/Cargo.toml` defines compile-time Cargo features:
 - `default = ["pty", "sqlite", "keytar", "zlib"]`
-- `--specialize` passes `--no-default-features --features <detected>` so unused native adapters and `flate2` compression tables are stripped at link time (`4.13 MB` full $\rightarrow$ `4.00 MB` minimal / `4.10 MB` Draw.io).
+- `--specialize` passes `--no-default-features --features <detected>` so unused native adapters and `flate2` compression tables are stripped at link time (`4.13 MB` full → `4.00 MB` minimal / `4.10 MB` Draw.io).
 
 ## Adding a Native Adapter (Contributor Guide)
 
-1. **Expose the Android API** in `native_adapters_java()` inside [templates.rs](file:///Users/beingthepraveen/Dev/projects/kirowin/crates/electron2apk-cli/src/templates.rs). Because the JS engine runs on the `"electron-main-rs"` pthread, JNI calls use the `JavaVM` and `GlobalRef` cached during `nativeInit`.
-2. **Add the Rust wrapper & feature gate** in [adapters.rs](file:///Users/beingthepraveen/Dev/projects/kirowin/crates/android-rt/src/adapters.rs) (with a host fallback for `cargo test`) and register it on `__e2a` in [lib.rs](file:///Users/beingthepraveen/Dev/projects/kirowin/crates/android-rt/src/lib.rs).
-3. **Wire the JS module shim** in [bootstrap.rs](file:///Users/beingthepraveen/Dev/projects/kirowin/crates/android-rt/src/bootstrap.rs) and register its specifier in [module_loader.rs](file:///Users/beingthepraveen/Dev/projects/kirowin/crates/android-rt/src/module_loader.rs).
-4. **Register static detection & differential conformance vectors** in [analyzer.rs](file:///Users/beingthepraveen/Dev/projects/kirowin/crates/asar-core/src/analyzer.rs) and [conformance/suite.mjs](file:///Users/beingthepraveen/Dev/projects/kirowin/conformance/suite.mjs).
+1. **Expose the Android API** in `native_adapters_java()` inside [templates.rs](../crates/electron2apk-cli/src/templates.rs). Because the JS engine runs on the `"electron-main-rs"` pthread, JNI calls use the `JavaVM` and `GlobalRef` cached during `nativeInit`.
+2. **Add the Rust wrapper & feature gate** in [adapters.rs](../crates/android-rt/src/adapters.rs) (with a host fallback for `cargo test`) and register it on `__e2a` in [lib.rs](../crates/android-rt/src/lib.rs).
+3. **Wire the JS module shim** in [bootstrap.rs](../crates/android-rt/src/bootstrap.rs) and register its specifier in [module_loader.rs](../crates/android-rt/src/module_loader.rs).
+4. **Register static detection & differential conformance vectors** in [analyzer.rs](../crates/asar-core/src/analyzer.rs) and [conformance/suite.mjs](../conformance/suite.mjs).

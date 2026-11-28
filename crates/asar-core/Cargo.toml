@@ -1,7 +1,10 @@
 [package]
 name = "asar-core"
-version = "0.1.0"
-edition = "2021"
+description = "ASAR archive inspector, compatibility analyzer, and capability detector for electron2apk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
