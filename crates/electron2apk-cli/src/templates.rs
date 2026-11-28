@@ -600,6 +600,7 @@ public final class NativeAdapters {
 #[allow(clippy::too_many_arguments)]
 pub fn main_activity_java(
     app_name: &str,
+    pkg_name: &str,
     app_version: &str,
     main_script: &str,
     entry_html: &str,
@@ -672,6 +673,7 @@ public final class MainActivity extends Activity {{
     private static final int REQ_CREATE_DOCUMENT = 4002;
 
     private static final String APP_NAME = "{app_name}";
+    private static final String PKG_NAME = "{pkg_name}";
     private static final String APP_VERSION = "{app_version}";
     private static final String MAIN_SCRIPT = "{main_script}";
     private static final String DEFAULT_ENTRY_HTML = "{entry_html}";
@@ -742,6 +744,14 @@ public final class MainActivity extends Activity {{
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
+        String uaPkg = PKG_NAME.trim().replaceAll("\\s+", "-");
+        String uaApp = APP_NAME.trim().replaceAll("\\s+", "-");
+        String baseUa = settings.getUserAgentString();
+        StringBuilder ua = new StringBuilder(baseUa != null ? baseUa : "");
+        if (!uaPkg.isEmpty()) ua.append(" ").append(uaPkg).append("/").append(APP_VERSION);
+        if (!uaApp.isEmpty() && !uaApp.equals(uaPkg)) ua.append(" ").append(uaApp).append("/").append(APP_VERSION);
+        ua.append(" Electron/33.0.0");
+        settings.setUserAgentString(ua.toString());
 
         // NOTE: Zero direct JS-object bridge annotations registered on this WebView.
         // All IPC travels over origin-restricted WebView.createWebMessageChannel() ports.
@@ -1359,6 +1369,7 @@ public final class MainActivity extends Activity {{
 }}
 "##,
         app_name = java_str(app_name),
+        pkg_name = java_str(pkg_name),
         app_version = java_str(app_version),
         main_script = java_str(main_script),
         entry_html = java_str(entry_html),
@@ -1491,6 +1502,7 @@ mod tests {
     fn security_regression_zero_javascript_interface_and_strict_csp() {
         let java = main_activity_java(
             "TestApp",
+            "test-app",
             "1.0.0",
             "main.js",
             "index.html",

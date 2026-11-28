@@ -195,6 +195,7 @@ pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, Str
         java_src_dir.join("MainActivity.java"),
         templates::main_activity_java(
             &app_name,
+            &manifest.name,
             &version_name,
             &manifest.main_script,
             &manifest.entry_html,
