@@ -18,7 +18,7 @@ concurrency:
 jobs:
   ci-gate:
     name: Verify Build, Tests, Conformance & Signed APK
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,6 +29,11 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Install Rust toolchain & Android arm64 target
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -37,15 +42,14 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Verify Node.js for differential conformance
-        run: node --version
-
       - name: Ensure Android SDK & NDK (android-34, build-tools;35.0.0)
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
           SDKMANAGER=""
           for cand in \
             "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)" \
+            "/opt/homebrew/share/android-commandlinetools/cmdline-tools/latest/bin/sdkmanager" \
             "$(command -v sdkmanager || true)"
           do
             if [ -n "$cand" ] && [ -x "$cand" ]; then
@@ -53,17 +57,20 @@ jobs:
               break
             fi
           done
-          if [ -n "$SDKMANAGER" ]; then
-            NEEDED=""
-            [ -f "$SDK_ROOT/platforms/android-34/android.jar" ] || NEEDED="$NEEDED platforms;android-34"
-            [ -d "$SDK_ROOT/build-tools/35.0.0" ] || NEEDED="$NEEDED build-tools;35.0.0"
-            if ! find "$SDK_ROOT/ndk" -type d -path "*/sysroot/usr/lib/aarch64-linux-android/*" 2>/dev/null | grep -q .; then
-              NEEDED="$NEEDED ndk;26.3.11579264"
-            fi
-            if [ -n "$NEEDED" ]; then
-              yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
-              "$SDKMANAGER" --sdk_root="$SDK_ROOT" $NEEDED
-            fi
+          if [ -z "$SDKMANAGER" ]; then
+            brew install --cask android-commandlinetools
+            SDK_ROOT="/opt/homebrew/share/android-commandlinetools"
+            SDKMANAGER="$(command -v sdkmanager || find "$SDK_ROOT" -name sdkmanager -type f | head -n 1)"
+          fi
+          NEEDED=""
+          [ -f "$SDK_ROOT/platforms/android-34/android.jar" ] || NEEDED="$NEEDED platforms;android-34"
+          [ -d "$SDK_ROOT/build-tools/35.0.0" ] || NEEDED="$NEEDED build-tools;35.0.0"
+          if ! find "$SDK_ROOT/ndk" -type d -path "*/sysroot/usr/lib/aarch64-linux-android/*" 2>/dev/null | grep -q .; then
+            NEEDED="$NEEDED ndk;26.3.11579264"
+          fi
+          if [ -n "$NEEDED" ]; then
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" $NEEDED
           fi
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
 
