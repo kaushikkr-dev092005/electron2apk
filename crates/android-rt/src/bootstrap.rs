@@ -1,0 +1,942 @@
+pub const JS_BOOTSTRAP: &str = r#"
+(function () {
+  const osInfo = JSON.parse(__e2a.osInfo());
+
+  globalThis.console = {
+    log: (...args) => __e2a.log('info', args.map(String).join(' ')),
+    info: (...args) => __e2a.log('info', args.map(String).join(' ')),
+    warn: (...args) => __e2a.log('warn', args.map(String).join(' ')),
+    error: (...args) => __e2a.log('error', args.map(String).join(' ')),
+    debug: (...args) => __e2a.log('info', args.map(String).join(' ')),
+  };
+
+  class EventEmitter {
+    constructor() { this._ev = new Map(); }
+    on(name, fn) {
+      const k = String(name);
+      if (!this._ev.has(k)) this._ev.set(k, []);
+      this._ev.get(k).push(fn);
+      return this;
+    }
+    addListener(n, fn) { return this.on(n, fn); }
+    once(name, fn) {
+      const wrap = (...a) => { this.removeListener(name, wrap); fn(...a); };
+      return this.on(name, wrap);
+    }
+    off(name, fn) { return this.removeListener(name, fn); }
+    removeListener(name, fn) {
+      const list = this._ev.get(String(name));
+      if (!list) return this;
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+      return this;
+    }
+    removeAllListeners(name) {
+      if (name === undefined) this._ev.clear();
+      else this._ev.delete(String(name));
+      return this;
+    }
+    emit(name, ...args) {
+      const list = this._ev.get(String(name));
+      if (!list || list.length === 0) return false;
+      for (const fn of [...list]) fn(...args);
+      return true;
+    }
+    listenerCount(name) {
+      const list = this._ev.get(String(name));
+      return list ? list.length : 0;
+    }
+  }
+
+  // Real Rust event-loop timers
+  const timerCallbacks = new Map();
+  let nextTimerId = 1;
+  globalThis.__e2aFireTimers = (ids) => {
+    for (const id of ids) {
+      const entry = timerCallbacks.get(id);
+      if (!entry) continue;
+      if (!entry.repeat) timerCallbacks.delete(id);
+      try {
+        entry.fn(...entry.args);
+      } catch (err) {
+        console.error('Timer callback error:', err && (err.stack || err));
+      }
+    }
+  };
+  globalThis.setTimeout = (fn, ms = 0, ...args) => {
+    const id = nextTimerId++;
+    if (typeof fn === 'function') {
+      timerCallbacks.set(id, { fn, args, repeat: false });
+      __e2a.scheduleTimer(id, Math.max(0, Number(ms) || 0), false);
+    }
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    timerCallbacks.delete(Number(id));
+    __e2a.cancelTimer(Number(id) || 0);
+  };
+  globalThis.setInterval = (fn, ms = 16, ...args) => {
+    const id = nextTimerId++;
+    if (typeof fn === 'function') {
+      timerCallbacks.set(id, { fn, args, repeat: true });
+      __e2a.scheduleTimer(id, Math.max(1, Number(ms) || 1), true);
+    }
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    timerCallbacks.delete(Number(id));
+    __e2a.cancelTimer(Number(id) || 0);
+  };
+
+  globalThis.process = {
+    platform: 'android',
+    arch: 'arm64',
+    type: 'browser',
+    defaultApp: false,
+    argv: ['electron'],
+    execPath: '/system/bin/app_process64',
+    version: 'v22.0.0-rust-boa',
+    versions: {
+      node: '22.0.0-boa',
+      electron: '33.0.0-electron2apk',
+      chrome: 'Android-WebView',
+    },
+    env: {
+      HOME: osInfo.homedir,
+      TMPDIR: osInfo.tmpdir,
+      ELECTRON2APK_RUNTIME: 'rust-boa-es2023',
+    },
+    cwd: () => osInfo.appDir,
+    chdir: () => {},
+    resourcesPath: osInfo.appDir,
+    on: () => globalThis.process,
+    once: () => globalThis.process,
+    off: () => globalThis.process,
+    removeAllListeners: () => globalThis.process,
+    nextTick: (fn, ...args) => Promise.resolve().then(() => fn(...args)),
+  };
+
+  // Real Uint8Array-backed Buffer implementation
+  const B64_ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  function bytesToBase64(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 3) {
+      const b0 = bytes[i];
+      const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+      const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      const trip = (b0 << 16) | (b1 << 8) | b2;
+      out += B64_ALPHA[(trip >> 18) & 63];
+      out += B64_ALPHA[(trip >> 12) & 63];
+      out += i + 1 < bytes.length ? B64_ALPHA[(trip >> 6) & 63] : '=';
+      out += i + 2 < bytes.length ? B64_ALPHA[trip & 63] : '=';
+    }
+    return out;
+  }
+  function base64ToBytes(str) {
+    const clean = String(str).replace(/[^A-Za-z0-9+/=]/g, '');
+    const out = [];
+    for (let i = 0; i < clean.length; i += 4) {
+      const c0 = B64_ALPHA.indexOf(clean[i]);
+      const c1 = B64_ALPHA.indexOf(clean[i + 1]);
+      const c2 = clean[i + 2] === '=' ? -1 : B64_ALPHA.indexOf(clean[i + 2]);
+      const c3 = clean[i + 3] === '=' ? -1 : B64_ALPHA.indexOf(clean[i + 3]);
+      if (c0 < 0 || c1 < 0) break;
+      out.push((c0 << 2) | (c1 >> 4));
+      if (c2 >= 0) out.push(((c1 & 15) << 4) | (c2 >> 2));
+      if (c3 >= 0) out.push(((c2 & 3) << 6) | c3);
+    }
+    return new Uint8Array(out);
+  }
+  function utf8Encode(str) {
+    const out = [];
+    for (let i = 0; i < str.length; i++) {
+      let c = str.charCodeAt(i);
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) { out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f)); }
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+        const c2 = str.charCodeAt(++i);
+        const cp = 0x10000 + (((c & 0x3ff) << 10) | (c2 & 0x3ff));
+        out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      } else {
+        out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+      }
+    }
+    return new Uint8Array(out);
+  }
+  function utf8Decode(bytes) {
+    let out = '';
+    let i = 0;
+    while (i < bytes.length) {
+      const b0 = bytes[i++];
+      if (b0 < 0x80) out += String.fromCharCode(b0);
+      else if ((b0 & 0xe0) === 0xc0) {
+        const b1 = bytes[i++] & 0x3f;
+        out += String.fromCharCode(((b0 & 0x1f) << 6) | b1);
+      } else if ((b0 & 0xf0) === 0xe0) {
+        const b1 = bytes[i++] & 0x3f;
+        const b2 = bytes[i++] & 0x3f;
+        out += String.fromCharCode(((b0 & 0x0f) << 12) | (b1 << 6) | b2);
+      } else {
+        const b1 = bytes[i++] & 0x3f;
+        const b2 = bytes[i++] & 0x3f;
+        const b3 = bytes[i++] & 0x3f;
+        const cp = (((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3) - 0x10000;
+        out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+      }
+    }
+    return out;
+  }
+
+  class E2ABuffer extends Uint8Array {
+    static from(val, enc = 'utf8') {
+      if (val instanceof Uint8Array) return new E2ABuffer(val);
+      if (Array.isArray(val)) return new E2ABuffer(val);
+      if (val instanceof ArrayBuffer) return new E2ABuffer(new Uint8Array(val));
+      const s = String(val ?? '');
+      const e = String(enc || 'utf8').toLowerCase();
+      if (e === 'hex') {
+        const arr = new Uint8Array(Math.floor(s.length / 2));
+        for (let i = 0; i < arr.length; i++) arr[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16) || 0;
+        return new E2ABuffer(arr);
+      }
+      if (e === 'base64') return new E2ABuffer(base64ToBytes(s));
+      return new E2ABuffer(utf8Encode(s));
+    }
+    static alloc(n, fill = 0) {
+      const b = new E2ABuffer(Number(n) || 0);
+      if (fill) b.fill(Number(fill) & 0xff);
+      return b;
+    }
+    static isBuffer(x) { return x instanceof Uint8Array; }
+    static concat(list) {
+      let total = 0;
+      for (const item of list) total += item.length;
+      const out = new E2ABuffer(total);
+      let off = 0;
+      for (const item of list) {
+        out.set(item, off);
+        off += item.length;
+      }
+      return out;
+    }
+    toString(enc = 'utf8', start = 0, end = this.length) {
+      const view = this.subarray(start, end);
+      const e = String(enc || 'utf8').toLowerCase();
+      if (e === 'hex') {
+        let h = '';
+        for (let i = 0; i < view.length; i++) h += view[i].toString(16).padStart(2, '0');
+        return h;
+      }
+      if (e === 'base64') return bytesToBase64(view);
+      return utf8Decode(view);
+    }
+    readUInt32LE(offset = 0) {
+      return (this[offset] | (this[offset + 1] << 8) | (this[offset + 2] << 16) | (this[offset + 3] << 24)) >>> 0;
+    }
+    writeUInt32LE(value, offset = 0) {
+      this[offset] = value & 0xff;
+      this[offset + 1] = (value >>> 8) & 0xff;
+      this[offset + 2] = (value >>> 16) & 0xff;
+      this[offset + 3] = (value >>> 24) & 0xff;
+      return offset + 4;
+    }
+  }
+  globalThis.Buffer = E2ABuffer;
+
+  const pathMod = {
+    sep: '/',
+    delimiter: ':',
+    join: (...parts) => {
+      const cleaned = [];
+      let isAbs = false;
+      for (const part of parts) {
+        if (part === undefined || part === null) continue;
+        const s = String(part);
+        if (!s) continue;
+        if (cleaned.length === 0 && s.startsWith('/')) isAbs = true;
+        for (const seg of s.split('/')) {
+          if (!seg || seg === '.') continue;
+          if (seg === '..') {
+            if (cleaned.length > 0 && cleaned[cleaned.length - 1] !== '..') cleaned.pop();
+            else if (!isAbs) cleaned.push('..');
+          } else {
+            cleaned.push(seg);
+          }
+        }
+      }
+      const res = (isAbs ? '/' : '') + cleaned.join('/');
+      return res || (isAbs ? '/' : '.');
+    },
+    resolve: (...parts) => {
+      let acc = osInfo.appDir;
+      for (const p of parts) {
+        if (!p) continue;
+        const s = String(p);
+        acc = s.startsWith('/') ? pathMod.join(s) : pathMod.join(acc, s);
+      }
+      return acc;
+    },
+    dirname: (p) => {
+      const s = String(p);
+      const idx = s.lastIndexOf('/');
+      if (idx <= 0) return idx === 0 ? '/' : '.';
+      return s.slice(0, idx);
+    },
+    basename: (p, ext) => {
+      const s = String(p);
+      const base = s.slice(s.lastIndexOf('/') + 1);
+      return ext && base.endsWith(ext) ? base.slice(0, base.length - ext.length) : base;
+    },
+    extname: (p) => {
+      const base = pathMod.basename(p);
+      const idx = base.lastIndexOf('.');
+      return idx > 0 ? base.slice(idx) : '';
+    },
+    normalize: (p) => pathMod.join(String(p)),
+    isAbsolute: (p) => String(p).startsWith('/'),
+    win32: { normalize: (p) => String(p) },
+    posix: null,
+  };
+  pathMod.posix = pathMod;
+
+  const fsPromises = {
+    readFile: async (p) => __e2a.readFile(String(p)),
+    writeFile: async (p, data) => __e2a.writeFile(String(p), String(data)),
+    appendFile: async (p, data) => __e2a.appendFile(String(p), String(data)),
+    readdir: async (p) => JSON.parse(__e2a.readdir(String(p))),
+    mkdir: async (p) => __e2a.mkdir(String(p)),
+    unlink: async (p) => __e2a.unlink(String(p)),
+    rename: async (a, b) => __e2a.rename(String(a), String(b)),
+    copyFile: async (a, b) => __e2a.copyFile(String(a), String(b)),
+    stat: async (p) => JSON.parse(__e2a.stat(String(p))),
+    lstat: async (p) => JSON.parse(__e2a.stat(String(p))),
+  };
+
+  const realpathSync = (p) => pathMod.resolve(String(p));
+  realpathSync.native = realpathSync;
+
+  const fsMod = {
+    constants: {
+      O_NOFOLLOW: 131072,
+      O_RDONLY: 0,
+      O_WRONLY: 1,
+      O_RDWR: 2,
+      O_CREAT: 64,
+      O_EXCL: 128,
+      O_TRUNC: 512,
+      O_APPEND: 1024,
+      O_SYNC: 1052672,
+      F_OK: 0,
+      R_OK: 4,
+      W_OK: 2,
+      X_OK: 1,
+    },
+    readFileSync: (p) => __e2a.readFile(String(p)),
+    writeFileSync: (p, data) => __e2a.writeFile(String(p), String(data)),
+    appendFileSync: (p, data) => __e2a.appendFile(String(p), String(data)),
+    existsSync: (p) => __e2a.exists(String(p)),
+    readdirSync: (p) => JSON.parse(__e2a.readdir(String(p))),
+    mkdirSync: (p) => __e2a.mkdir(String(p)),
+    unlinkSync: (p) => __e2a.unlink(String(p)),
+    rmSync: (p) => __e2a.unlink(String(p)),
+    renameSync: (a, b) => __e2a.rename(String(a), String(b)),
+    copyFileSync: (a, b) => __e2a.copyFile(String(a), String(b)),
+    statSync: (p) => JSON.parse(__e2a.stat(String(p))),
+    lstatSync: (p) => JSON.parse(__e2a.stat(String(p))),
+    realpathSync,
+    watchFile: () => {},
+    unwatchFile: () => {},
+    watch: () => ({ close: () => {}, on: () => {} }),
+    promises: fsPromises,
+  };
+
+  const osMod = {
+    platform: () => 'android',
+    arch: () => 'arm64',
+    release: () => osInfo.release,
+    type: () => 'Linux',
+    totalmem: () => osInfo.totalmem,
+    freemem: () => osInfo.freemem,
+    cpus: () => Array.from({ length: osInfo.cpus || 8 }, (_, i) => ({ model: 'ARMv8 Cortex Core #' + i, speed: 2400 })),
+    homedir: () => osInfo.homedir,
+    tmpdir: () => osInfo.tmpdir,
+    EOL: '\n',
+  };
+
+  const cryptoMod = {
+    randomUUID: () => __e2a.randomUuid(),
+    createHash: (_alg) => {
+      let buf = '';
+      return {
+        update(chunk) {
+          buf += String(chunk);
+          return this;
+        },
+        digest(_enc) {
+          return __e2a.sha256(buf);
+        },
+      };
+    },
+  };
+
+  const urlMod = {
+    fileURLToPath: (u) => {
+      const s = String(u);
+      return decodeURIComponent(s.replace(/^file:\/\//, ''));
+    },
+    pathToFileURL: (p) => {
+      const href = 'file://' + encodeURI(pathMod.resolve(String(p)));
+      return { href, toString: () => href };
+    },
+    format: (obj) => {
+      if (typeof obj === 'string') return obj;
+      const proto = obj.protocol || 'file:';
+      const slashes = obj.slashes ? '//' : '';
+      let q = '';
+      if (obj.query && typeof obj.query === 'object') {
+        const parts = Object.entries(obj.query).map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(String(v)));
+        if (parts.length) q = '?' + parts.join('&');
+      } else if (obj.search) {
+        q = String(obj.search);
+      }
+      return proto + slashes + (obj.pathname || '') + q;
+    },
+    parse: (s) => ({ href: String(s), pathname: String(s).split('?')[0] }),
+  };
+
+  const utilMod = {
+    promisify: (fn) => (...args) => new Promise((resolve, reject) => {
+      fn(...args, (err, res) => (err ? reject(err) : resolve(res)));
+    }),
+    inherits: (ctor, superCtor) => {
+      Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
+    },
+    format: (...args) => args.map(String).join(' '),
+    inspect: (v) => { try { return JSON.stringify(v); } catch (_) { return String(v); } },
+  };
+
+  function runZlib(mode, data) {
+    const bytes = data instanceof Uint8Array ? data : E2ABuffer.from(String(data ?? ''), 'utf8');
+    const b64In = bytesToBase64(bytes);
+    const b64Out = __e2a.zlibTransform(mode, b64In);
+    return E2ABuffer.from(b64Out, 'base64');
+  }
+
+  const zlibMod = {
+    gzipSync: (d) => runZlib('gzip', d),
+    gunzipSync: (d) => runZlib('gunzip', d),
+    deflateSync: (d) => runZlib('deflate', d),
+    inflateSync: (d) => runZlib('inflate', d),
+    deflateRawSync: (d) => runZlib('deflateRaw', d),
+    inflateRawSync: (d) => runZlib('inflateRaw', d),
+  };
+
+  const childProcessMod = {
+    spawn: () => {
+      const ee = new EventEmitter();
+      ee.stdout = new EventEmitter();
+      ee.stderr = new EventEmitter();
+      ee.kill = () => {};
+      Promise.resolve().then(() => ee.emit('close', 0));
+      return ee;
+    },
+    execFile: (_f, _a, cb) => {
+      if (typeof cb === 'function') cb(null, '', '');
+    },
+  };
+
+  // Native Android Kernel PTY (`require('node-pty')`)
+  const ptyCallbacks = new Map();
+  globalThis.__e2aPtyData = (id, data) => {
+    const entry = ptyCallbacks.get(id);
+    if (entry) {
+      for (const fn of entry.onData) fn(data);
+    }
+  };
+  globalThis.__e2aPtyExit = (id, exitCode) => {
+    const entry = ptyCallbacks.get(id);
+    if (entry) {
+      for (const fn of entry.onExit) fn({ exitCode, signal: 0 });
+      ptyCallbacks.delete(id);
+    }
+  };
+  const nodePtyMod = {
+    spawn: (file = '/system/bin/sh', args = [], opts = {}) => {
+      const cols = Number(opts.cols || 80);
+      const rows = Number(opts.rows || 24);
+      const cwd = String(opts.cwd || osInfo.homedir);
+      const info = JSON.parse(__e2a.ptySpawn(String(file), JSON.stringify(args || []), cwd, cols, rows));
+      const id = info.id;
+      const entry = { onData: [], onExit: [] };
+      ptyCallbacks.set(id, entry);
+      return {
+        pid: info.pid,
+        cols,
+        rows,
+        process: String(file),
+        write: (data) => __e2a.ptyWrite(id, String(data)),
+        resize: (c, r) => __e2a.ptyResize(id, Number(c), Number(r)),
+        kill: () => __e2a.ptyKill(id),
+        onData: (fn) => {
+          entry.onData.push(fn);
+          return { dispose: () => { const i = entry.onData.indexOf(fn); if (i >= 0) entry.onData.splice(i, 1); } };
+        },
+        onExit: (fn) => {
+          entry.onExit.push(fn);
+          return { dispose: () => { const i = entry.onExit.indexOf(fn); if (i >= 0) entry.onExit.splice(i, 1); } };
+        },
+      };
+    },
+  };
+
+  // Native Android SQLiteDatabase adapter (`better-sqlite3` + `node:sqlite`)
+  class NativeSqliteDatabase {
+    constructor(dbPath = ':memory:') {
+      const target = dbPath === ':memory:' ? ':memory:' : pathMod.resolve(osInfo.userData, String(dbPath));
+      this._id = __e2a.sqliteOpen(target);
+      this._open = true;
+    }
+    exec(sql) {
+      __e2a.sqliteExec(this._id, String(sql));
+      return this;
+    }
+    prepare(sql) {
+      const id = this._id;
+      const q = String(sql);
+      return {
+        run: (...params) => {
+          const r = JSON.parse(__e2a.sqliteRun(id, q, JSON.stringify(params)));
+          if (!r.ok) throw new Error(r.error || 'sqlite run error');
+          return { changes: r.changes || 0, lastInsertRowid: r.lastInsertRowid || 0 };
+        },
+        all: (...params) => {
+          const r = JSON.parse(__e2a.sqliteQuery(id, q, JSON.stringify(params)));
+          if (!r.ok) throw new Error(r.error || 'sqlite query error');
+          return r.rows || [];
+        },
+        get: (...params) => {
+          const r = JSON.parse(__e2a.sqliteQuery(id, q, JSON.stringify(params)));
+          if (!r.ok) throw new Error(r.error || 'sqlite get error');
+          return (r.rows && r.rows[0]) || undefined;
+        },
+      };
+    }
+    close() {
+      if (this._open) {
+        __e2a.sqliteClose(this._id);
+        this._open = false;
+      }
+    }
+  }
+
+  const keytarMod = {
+    setPassword: async (service, account, password) =>
+      __e2a.keytarSet(String(service), String(account), String(password)),
+    getPassword: async (service, account) =>
+      __e2a.keytarGet(String(service), String(account)),
+    deletePassword: async (service, account) =>
+      __e2a.keytarDelete(String(service), String(account)),
+  };
+
+  // Common Electron ecosystem shims
+  class ElectronStore {
+    constructor(opts = {}) {
+      const name = (opts && opts.name) || 'config';
+      this._path = pathMod.join(osInfo.userData, name + '.json');
+      this._data = {};
+      try {
+        if (__e2a.exists(this._path)) {
+          this._data = JSON.parse(__e2a.readFile(this._path));
+        }
+      } catch (_) {}
+    }
+    _flush() {
+      try { __e2a.writeFile(this._path, JSON.stringify(this._data)); } catch (_) {}
+    }
+    get(key, defVal) {
+      return Object.prototype.hasOwnProperty.call(this._data, key) ? this._data[key] : defVal;
+    }
+    set(key, val) {
+      if (typeof key === 'object' && key !== null) Object.assign(this._data, key);
+      else this._data[String(key)] = val;
+      this._flush();
+    }
+    has(key) { return Object.prototype.hasOwnProperty.call(this._data, key); }
+    delete(key) { delete this._data[String(key)]; this._flush(); }
+    get size() { return Object.keys(this._data).length; }
+    get store() { return this._data; }
+  }
+
+  const electronLog = {
+    info: (...a) => console.log(...a),
+    warn: (...a) => console.warn(...a),
+    error: (...a) => console.error(...a),
+    debug: (...a) => console.log(...a),
+    transports: { file: { level: 'info' }, console: { level: 'info' } },
+  };
+
+  const autoUpdater = new EventEmitter();
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = false;
+  autoUpdater.logger = electronLog;
+  autoUpdater.checkForUpdates = async () => null;
+  autoUpdater.downloadUpdate = async () => null;
+  autoUpdater.quitAndInstall = () => {};
+
+  const appListeners = new Map();
+  const ipcHandlers = new Map();
+  const ipcListeners = new Map();
+  let customAppName = osInfo.appName;
+  let windowCfg = {
+    title: osInfo.appName,
+    width: 1200,
+    height: 800,
+    backgroundColor: '#0b0e14',
+    entryHtml: '',
+    preloadScript: '',
+  };
+
+  const app = {
+    isPackaged: true,
+    get name() { return customAppName; },
+    set name(v) { customAppName = String(v); },
+    getName: () => customAppName,
+    setName: (v) => { customAppName = String(v); },
+    setAppUserModelId: () => {},
+    getVersion: () => osInfo.appVersion,
+    getLocale: () => 'en-US',
+    getPath: (name) => {
+      if (name === 'userData' || name === 'appData') return osInfo.userData;
+      if (name === 'temp') return osInfo.tmpdir;
+      if (name === 'documents') return osInfo.documents;
+      return osInfo.homedir;
+    },
+    isReady: () => true,
+    requestSingleInstanceLock: () => true,
+    disableHardwareAcceleration: () => {},
+    enableSandbox: () => {},
+    commandLine: {
+      _switches: new Map(),
+      appendSwitch: (k, v) => app.commandLine._switches.set(String(k), v === undefined ? '' : String(v)),
+      hasSwitch: (k) => app.commandLine._switches.has(String(k)),
+      getSwitchValue: (k) => app.commandLine._switches.get(String(k)) || '',
+      removeSwitch: (k) => app.commandLine._switches.delete(String(k)),
+    },
+    on: (ev, fn) => {
+      if (!appListeners.has(ev)) appListeners.set(ev, []);
+      appListeners.get(ev).push(fn);
+      if (ev === 'ready') Promise.resolve().then(() => fn()).catch((err) => console.error('app ready error:', err && (err.stack || err)));
+    },
+    once: (ev, fn) => app.on(ev, fn),
+    whenReady: () => ({
+      then: (fn, rej) =>
+        Promise.resolve()
+          .then(fn)
+          .catch((err) => {
+            console.error('app.whenReady error:', err && (err.stack || err));
+            if (rej) return rej(err);
+          }),
+    }),
+    getAppPath: () => osInfo.appDir,
+    setAsDefaultProtocolClient: () => true,
+    isDefaultProtocolClient: () => false,
+    quit: () => {},
+    exit: () => {},
+  };
+
+  const windows = [];
+  class BrowserWindow extends EventEmitter {
+    constructor(opts = {}) {
+      super();
+      if (opts.title) windowCfg.title = String(opts.title);
+      if (opts.width) windowCfg.width = Number(opts.width);
+      if (opts.height) windowCfg.height = Number(opts.height);
+      if (opts.backgroundColor) windowCfg.backgroundColor = String(opts.backgroundColor);
+      if (opts.webPreferences && opts.webPreferences.preload) {
+        windowCfg.preloadScript = String(opts.webPreferences.preload);
+      }
+      __e2a.setWindowConfig(JSON.stringify(windowCfg));
+      windows.push(this);
+
+      const wc = new EventEmitter();
+      wc.send = (channel, ...args) => {
+        __e2a.pushRendererEvent(String(channel), JSON.stringify(args));
+      };
+      wc.openDevTools = () => {};
+      wc.pasteAndMatchStyle = () => {};
+      wc.setVisualZoomLevelLimits = () => {};
+      wc.isDestroyed = () => false;
+      wc.setWindowOpenHandler = () => {};
+      wc.executeJavaScript = async () => null;
+      this.webContents = wc;
+    }
+    loadFile(filePath) {
+      windowCfg.entryHtml = String(filePath);
+      __e2a.setWindowConfig(JSON.stringify(windowCfg));
+      return Promise.resolve();
+    }
+    loadURL(u) {
+      windowCfg.entryHtml = String(u);
+      __e2a.setWindowConfig(JSON.stringify(windowCfg));
+      return Promise.resolve();
+    }
+    show() {}
+    maximize() {}
+    unmaximize() {}
+    isMaximized() { return false; }
+    setFullScreen() {}
+    isFullScreen() { return false; }
+    getSize() { return [windowCfg.width, windowCfg.height]; }
+    getPosition() { return [0, 0]; }
+    setMenuBarVisibility() {}
+    isDestroyed() { return false; }
+    static getAllWindows() { return windows; }
+    static getFocusedWindow() { return windows[0] || null; }
+    static fromWebContents() { return windows[0] || null; }
+  }
+
+  const ipcMain = {
+    handle: (channel, fn) => {
+      ipcHandlers.set(String(channel), fn);
+    },
+    handleOnce: (channel, fn) => {
+      ipcHandlers.set(String(channel), (...args) => {
+        ipcHandlers.delete(String(channel));
+        return fn(...args);
+      });
+    },
+    removeHandler: (channel) => ipcHandlers.delete(String(channel)),
+    on: (channel, fn) => {
+      const ch = String(channel);
+      if (!ipcListeners.has(ch)) ipcListeners.set(ch, []);
+      ipcListeners.get(ch).push(fn);
+    },
+    once: (channel, fn) => {
+      const ch = String(channel);
+      const wrap = (...a) => {
+        const list = ipcListeners.get(ch);
+        if (list) {
+          const i = list.indexOf(wrap);
+          if (i >= 0) list.splice(i, 1);
+        }
+        fn(...a);
+      };
+      ipcMain.on(ch, wrap);
+    },
+    removeListener: (channel, fn) => {
+      const list = ipcListeners.get(String(channel));
+      if (!list) return;
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+    },
+  };
+
+  const makeSenderFrame = () => {
+    const raw = String(windowCfg.entryHtml || '');
+    const u = raw.startsWith('file://') ? raw : ('file://' + pathMod.resolve(osInfo.appDir, raw));
+    return { url: u };
+  };
+
+  const makeEventObj = () => {
+    const sender = (windows[0] && windows[0].webContents) || {
+      send: (ch, ...a) => __e2a.pushRendererEvent(String(ch), JSON.stringify(a)),
+    };
+    return {
+      sender,
+      reply: (ch, ...a) => sender.send(ch, ...a),
+      senderFrame: makeSenderFrame(),
+    };
+  };
+
+  const electronMod = {
+    app,
+    BrowserWindow,
+    ipcMain,
+    clipboard: {
+      readText: () => __e2a.clipboardRead(),
+      writeText: (t) => __e2a.clipboardWrite(String(t)),
+    },
+    ClipboardItem: function (d) { return d; },
+    shell: {
+      openExternal: async (u) => {
+        __e2a.pushRendererEvent('__e2a:openExternal', JSON.stringify([String(u)]));
+      },
+      showItemInFolder: () => {},
+    },
+    dialog: {
+      showMessageBox: async () => ({ response: 0 }),
+      showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+      showSaveDialog: async () => ({ canceled: true, filePath: '' }),
+    },
+    Menu: {
+      setApplicationMenu: () => {},
+      buildFromTemplate: () => ({ popup: () => {} }),
+    },
+    Tray: function () { return { setToolTip: () => {}, setContextMenu: () => {}, on: () => {} }; },
+    screen: {
+      getPrimaryDisplay: () => ({ id: 1, bounds: { x: 0, y: 0, width: 1080, height: 2400 }, workArea: { x: 0, y: 0, width: 1080, height: 2400 }, scaleFactor: 2.5 }),
+      getAllDisplays: () => [{ id: 1, bounds: { x: 0, y: 0, width: 1080, height: 2400 }, workArea: { x: 0, y: 0, width: 1080, height: 2400 }, scaleFactor: 2.5 }],
+    },
+    session: {
+      defaultSession: {
+        webRequest: {
+          onHeadersReceived: () => {},
+          onBeforeRequest: () => {},
+        },
+        setPermissionRequestHandler: () => {},
+      },
+    },
+    protocol: {
+      registerSchemesAsPrivileged: () => {},
+      handle: () => {},
+    },
+    nativeImage: {
+      createFromPath: () => ({ isEmpty: () => true }),
+    },
+    nativeTheme: {
+      shouldUseDarkColors: true,
+      themeSource: 'dark',
+      on: () => {},
+    },
+  };
+
+  globalThis.__e2aInvoke = (reqId, channel, argsJson) => {
+    const handler = ipcHandlers.get(String(channel));
+    if (!handler) {
+      __e2a.setIpcResult(reqId, false, 'No ipcMain.handle registered for channel: ' + channel);
+      return;
+    }
+    let parsedArgs = [];
+    try {
+      parsedArgs = JSON.parse(argsJson || '[]');
+      if (!Array.isArray(parsedArgs)) parsedArgs = [parsedArgs];
+    } catch (_) {
+      parsedArgs = [];
+    }
+    const event = makeEventObj();
+    Promise.resolve()
+      .then(() => handler(event, ...parsedArgs))
+      .then((res) => __e2a.setIpcResult(reqId, true, JSON.stringify(res === undefined ? null : res)))
+      .catch((err) => {
+        const msg = String(err && (err.stack || err.message || err));
+        console.error('IPC handler error [' + channel + ']:', msg);
+        __e2a.setIpcResult(reqId, false, msg);
+      });
+  };
+
+  globalThis.__e2aSend = (channel, argsJson) => {
+    if (channel === '__e2a:did-finish-load') {
+      if (windows[0] && windows[0].webContents) {
+        windows[0].webContents.emit('did-finish-load');
+      }
+      return;
+    }
+    const list = [...(ipcListeners.get(String(channel)) || [])];
+    let parsedArgs = [];
+    try {
+      parsedArgs = JSON.parse(argsJson || '[]');
+    } catch (_) {}
+    const event = makeEventObj();
+    for (const fn of list) fn(event, ...parsedArgs);
+  };
+
+  globalThis.__e2aRuntimeTelemetry = () => JSON.parse(__e2a.telemetry());
+
+  const moduleCache = {
+    electron: electronMod,
+    fs: fsMod,
+    'node:fs': fsMod,
+    'fs/promises': fsPromises,
+    'node:fs/promises': fsPromises,
+    path: pathMod,
+    'node:path': pathMod,
+    os: osMod,
+    'node:os': osMod,
+    crypto: cryptoMod,
+    'node:crypto': cryptoMod,
+    events: { EventEmitter, default: EventEmitter },
+    'node:events': { EventEmitter, default: EventEmitter },
+    url: urlMod,
+    'node:url': urlMod,
+    util: utilMod,
+    'node:util': utilMod,
+    zlib: zlibMod,
+    'node:zlib': zlibMod,
+    buffer: { Buffer: E2ABuffer, constants: { MAX_STRING_LENGTH: 536870888 } },
+    'node:buffer': { Buffer: E2ABuffer, constants: { MAX_STRING_LENGTH: 536870888 } },
+    child_process: childProcessMod,
+    'node:child_process': childProcessMod,
+    'node-pty': nodePtyMod,
+    'better-sqlite3': NativeSqliteDatabase,
+    sqlite: { DatabaseSync: NativeSqliteDatabase },
+    'node:sqlite': { DatabaseSync: NativeSqliteDatabase },
+    keytar: keytarMod,
+    'electron-store': ElectronStore,
+    'electron-log': electronLog,
+    'electron-updater': { autoUpdater },
+    'electron-context-menu': () => {},
+    crc: { crc32: () => 0 },
+    '@cantoo/pdf-lib': { PDFDocument: { load: async () => ({}) }, PDFHexString: {}, PDFName: {} },
+  };
+
+  globalThis.__e2aLoadCjsFile = (absPath) => {
+    const c = String(absPath);
+    if (moduleCache[c]) return moduleCache[c];
+    const raw = __e2a.readFile(c);
+    if (c.endsWith('.json')) {
+      const parsed = JSON.parse(raw);
+      moduleCache[c] = parsed;
+      return parsed;
+    }
+    const subMod = { exports: {} };
+    moduleCache[c] = subMod.exports;
+    const childDir = pathMod.dirname(c);
+    const fn = new Function('exports', 'require', 'module', '__filename', '__dirname', raw);
+    fn(subMod.exports, globalThis.__e2aMakeRequire(childDir), subMod, c, childDir);
+    moduleCache[c] = subMod.exports;
+    return subMod.exports;
+  };
+
+  globalThis.__e2aMakeRequire = (baseDir) => {
+    const localRequire = (id) => {
+      const key = String(id);
+      if (moduleCache[key]) return moduleCache[key];
+
+      const isRel = key.startsWith('./') || key.startsWith('../') || key.startsWith('/');
+      const resolved = isRel
+        ? pathMod.resolve(baseDir || osInfo.appDir, key)
+        : pathMod.join(osInfo.appDir, 'node_modules', key);
+
+      const candidates = [
+        resolved,
+        resolved + '.js',
+        resolved + '.mjs',
+        resolved + '.cjs',
+        resolved + '.json',
+        pathMod.join(resolved, 'index.js'),
+      ];
+
+      for (const c of candidates) {
+        if (__e2a.exists(c)) {
+          return globalThis.__e2aLoadCjsFile(c);
+        }
+      }
+
+      if (!isRel) {
+        __e2a.log('warn', 'Using stub for missing external module: ' + key);
+        const stub = new Proxy(function () { return stub; }, {
+          get: (_t, prop) => (prop === '__esModule' ? false : stub),
+        });
+        return stub;
+      }
+
+      throw new Error("Module not found in electron2apk Rust runtime: '" + key + "' (from " + baseDir + ")");
+    };
+    return localRequire;
+  };
+
+  globalThis.module = { exports: {} };
+  globalThis.exports = globalThis.module.exports;
+  globalThis.require = globalThis.__e2aMakeRequire(osInfo.appDir);
+})();
+"#;

@@ -1,0 +1,17 @@
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('voltpad', {
+  getTelemetry: () => ipcRenderer.invoke('system:telemetry'),
+  listNotes: () => ipcRenderer.invoke('notes:list'),
+  saveNote: (note) => ipcRenderer.invoke('notes:save', note),
+  deleteNote: (id) => ipcRenderer.invoke('notes:delete', id),
+  benchPing: (seq) => ipcRenderer.invoke('bench:ipc', seq),
+  runAdaptersSelfTest: () => ipcRenderer.invoke('adapters:selftest'),
+  startTerminal: () => ipcRenderer.invoke('terminal:start'),
+  writeTerminal: (data) => ipcRenderer.invoke('terminal:write', data),
+  resizeTerminal: (cols, rows) => ipcRenderer.invoke('terminal:resize', cols, rows),
+  onTerminalData: (cb) => ipcRenderer.on('terminal:data', (_evt, data) => cb(data)),
+  onBooted: (cb) => ipcRenderer.on('runtime:booted', (_evt, data) => cb(data)),
+  getNativeTelemetry: () =>
+    window.__electron2apk ? window.__electron2apk.getTelemetry() : null,
+});

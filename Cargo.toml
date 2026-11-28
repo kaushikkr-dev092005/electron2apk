@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/asar-core",
+    "crates/android-rt",
+    "crates/electron2apk-cli",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

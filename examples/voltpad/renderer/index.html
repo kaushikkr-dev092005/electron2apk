@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>VoltPad</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot"></div>
+        <div>
+          <div class="brand-title">VoltPad</div>
+          <div class="brand-sub">Electron App on Rust + Android WebView</div>
+        </div>
+      </div>
+      <span class="pill" id="engine-pill">ZERO-NODE</span>
+    </header>
+
+    <section class="metrics-grid">
+      <div class="metric-card accent">
+        <div class="metric-label">Process RAM (VmRSS)</div>
+        <div class="metric-value" id="m-rss">-- MB</div>
+        <div class="metric-foot">vs ~520 MB Desktop Electron</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Rust JNI IPC Latency</div>
+        <div class="metric-value" id="m-ipc">-- µs</div>
+        <div class="metric-foot" id="m-ipc-count">0 calls executed</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Host Kernel / ABI</div>
+        <div class="metric-value" id="m-arch">--</div>
+        <div class="metric-foot" id="m-kernel">Linux</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Device RAM</div>
+        <div class="metric-value" id="m-mem">--</div>
+        <div class="metric-foot" id="m-cpus">-- cores</div>
+      </div>
+    </section>
+
+    <section class="bench-bar">
+      <button id="btn-bench" class="btn btn-primary">Run 100x Rust IPC Benchmark</button>
+      <button id="btn-selftest" class="btn btn-emerald">Run v0.3 Adapters Self-Test</button>
+      <button id="btn-refresh" class="btn btn-ghost">Refresh Telemetry</button>
+      <div class="bench-result" id="bench-out">Tap benchmark or adapters self-test to verify SQLite, Keystore, zlib, PTY &amp; WebView isolation.</div>
+    </section>
+
+    <section class="notes-panel">
+      <div class="panel-head">
+        <h2>Native Kernel Terminal (node-pty · /dev/ptmx)</h2>
+        <span class="hash-tag" id="pty-status">PTY: booting...</span>
+      </div>
+      <div class="chip-row">
+        <button class="chip" data-cmd="uname -a && id">uname &amp; id</button>
+        <button class="chip" data-cmd="toybox | head -n 4">toybox</button>
+        <button class="chip" data-cmd="ls -la /system/bin/sh /system/bin/toybox">binaries</button>
+        <button class="chip" data-cmd="cat /proc/uptime">uptime</button>
+      </div>
+      <pre class="term-out" id="term-out"></pre>
+      <div class="term-input-row">
+        <span class="term-prompt">$</span>
+        <input id="term-cmd" type="text" placeholder="Type shell command (e.g. ls -la)..." />
+        <button id="btn-term-send" class="btn btn-emerald">Run</button>
+      </div>
+    </section>
+
+    <section class="notes-panel">
+      <div class="panel-head">
+        <h2>Native FS Notes Studio</h2>
+        <button id="btn-new" class="btn btn-emerald">+ New Note</button>
+      </div>
+
+      <div class="editor-box">
+        <input id="note-title" type="text" placeholder="Note title..." />
+        <textarea id="note-body" rows="5" placeholder="Write Markdown saved directly via Rust fs.writeFileSync..."></textarea>
+        <div class="editor-actions">
+          <span class="hash-tag" id="note-hash">SHA-256: --</span>
+          <button id="btn-save" class="btn btn-primary">Save to Android FS</button>
+        </div>
+      </div>
+
+      <div class="notes-list" id="notes-list"></div>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

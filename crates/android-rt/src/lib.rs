@@ -1,0 +1,1672 @@
+mod adapters;
+mod bootstrap;
+mod engine;
+mod module_loader;
+mod pty;
+
+use base64::Engine as _;
+use boa_engine::builtins::promise::PromiseState;
+use boa_engine::module::Module;
+use boa_engine::{
+    js_string, object::ObjectInitializer, property::Attribute, Context, JsArgs, JsError,
+    JsNativeError, JsResult, JsValue, NativeFunction, Source,
+};
+use engine::JsMainEngine;
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+use flate2::Compression;
+use jni::objects::{JClass, JString};
+use jni::sys::{jboolean, jstring, JNI_FALSE, JNI_TRUE};
+use jni::JNIEnv;
+use module_loader::E2AModuleLoader;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Cursor, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowConfig {
+    pub ok: bool,
+    pub title: String,
+    pub entry_html: String,
+    pub entry_query: String,
+    pub preload_script: Option<String>,
+    pub background_color: String,
+    pub width: u32,
+    pub height: u32,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RendererEvent {
+    pub channel: String,
+    pub args: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcResponse {
+    pub ok: bool,
+    pub data: serde_json::Value,
+    pub error: Option<String>,
+    pub duration_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySnapshot {
+    pub engine: String,
+    pub vm_rss_kb: u64,
+    pub threads: u64,
+    pub uptime_ms: u64,
+    pub ipc_count: u64,
+    pub avg_ipc_us: u64,
+    pub last_ipc_us: u64,
+    pub total_ipc_us: u64,
+}
+
+enum RuntimeCmd {
+    Init {
+        files_dir: PathBuf,
+        cache_dir: PathBuf,
+        app_dir: PathBuf,
+        main_script_rel: String,
+        app_name: String,
+        app_version: String,
+        allowed_caps_json: String,
+        reply: mpsc::Sender<WindowConfig>,
+    },
+    InvokeIpc {
+        channel: String,
+        args_json: String,
+        reply: mpsc::Sender<IpcResponse>,
+    },
+    SendIpc {
+        channel: String,
+        args_json: String,
+    },
+    PtyData {
+        id: u32,
+        data: String,
+    },
+    PtyExit {
+        id: u32,
+        exit_code: i32,
+    },
+}
+
+struct TimerEntry {
+    id: u64,
+    fire_at: Instant,
+    interval: Option<Duration>,
+}
+
+struct SharedBridge {
+    cmd_tx: mpsc::Sender<RuntimeCmd>,
+    renderer_events: Arc<Mutex<Vec<RendererEvent>>>,
+    has_renderer_events: Arc<AtomicBool>,
+    start_instant: Instant,
+    ipc_count: AtomicU64,
+    total_ipc_us: AtomicU64,
+    last_ipc_us: AtomicU64,
+}
+
+struct WorkerState {
+    files_dir: PathBuf,
+    cache_dir: PathBuf,
+    app_dir: PathBuf,
+    user_data_dir: PathBuf,
+    docs_dir: PathBuf,
+    app_name: String,
+    app_version: String,
+    allowed_caps: HashSet<String>,
+    window_cfg: WindowConfig,
+    clipboard_text: String,
+    pending_ipc: HashMap<u64, mpsc::Sender<IpcResponse>>,
+    timers: Vec<TimerEntry>,
+    renderer_events: Arc<Mutex<Vec<RendererEvent>>>,
+    has_renderer_events: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<RuntimeCmd>,
+    next_req_id: u64,
+    uuid_seq: u64,
+}
+
+thread_local! {
+    static WORKER_STATE: RefCell<Option<WorkerState>> = const { RefCell::new(None) };
+}
+
+static BRIDGE: OnceLock<SharedBridge> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+extern "C" {
+    fn __android_log_write(
+        prio: i32,
+        tag: *const std::ffi::c_char,
+        text: *const std::ffi::c_char,
+    ) -> i32;
+}
+
+fn android_log(level: &str, msg: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::CString;
+        let prio = match level {
+            "error" => 6,
+            "warn" => 5,
+            _ => 4,
+        };
+        if let (Ok(tag), Ok(cmsg)) = (CString::new("Electron2ApkRt"), CString::new(msg)) {
+            unsafe {
+                __android_log_write(prio, tag.as_ptr(), cmsg.as_ptr());
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        eprintln!("[Electron2ApkRt:{level}] {msg}");
+    }
+}
+
+fn ensure_bridge() -> &'static SharedBridge {
+    BRIDGE.get_or_init(|| {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<RuntimeCmd>();
+        let renderer_events = Arc::new(Mutex::new(Vec::new()));
+        let has_renderer_events = Arc::new(AtomicBool::new(false));
+        let events_clone = Arc::clone(&renderer_events);
+        let has_clone = Arc::clone(&has_renderer_events);
+        let worker_tx = cmd_tx.clone();
+
+        thread::Builder::new()
+            .name("electron-main-rs".into())
+            .stack_size(12 * 1024 * 1024)
+            .spawn(move || run_worker_loop(cmd_rx, worker_tx, events_clone, has_clone))
+            .expect("failed to spawn electron-main-rs thread");
+
+        SharedBridge {
+            cmd_tx,
+            renderer_events,
+            has_renderer_events,
+            start_instant: Instant::now(),
+            ipc_count: AtomicU64::new(0),
+            total_ipc_us: AtomicU64::new(0),
+            last_ipc_us: AtomicU64::new(0),
+        }
+    })
+}
+
+fn with_state<R>(f: impl FnOnce(&mut WorkerState) -> R) -> R {
+    WORKER_STATE.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let st = opt.as_mut().expect("WorkerState not initialized");
+        f(st)
+    })
+}
+
+fn require_cap(cap: &str) -> Result<(), String> {
+    with_state(|s| {
+        if s.allowed_caps.is_empty() || s.allowed_caps.contains("*") || s.allowed_caps.contains(cap)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "Capability '{cap}' is disabled by specialized APK policy"
+            ))
+        }
+    })
+}
+
+fn normalize_path(base: &Path, input: &str) -> Result<PathBuf, String> {
+    let raw = Path::new(input);
+    let mut joined = if raw.is_absolute() {
+        PathBuf::new()
+    } else {
+        base.to_path_buf()
+    };
+
+    for comp in raw.components() {
+        match comp {
+            Component::RootDir => joined.push("/"),
+            Component::Normal(p) => joined.push(p),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                joined.pop();
+            }
+            Component::Prefix(_) => {}
+        }
+    }
+
+    Ok(joined)
+}
+
+fn resolve_sandbox_path(state: &WorkerState, input: &str) -> Result<PathBuf, String> {
+    let resolved = normalize_path(&state.app_dir, input)?;
+    let allowed_roots = [
+        &state.files_dir,
+        &state.cache_dir,
+        &state.app_dir,
+        &state.user_data_dir,
+        &state.docs_dir,
+    ];
+    if allowed_roots.iter().any(|root| resolved.starts_with(root)) {
+        Ok(resolved)
+    } else {
+        Err(format!(
+            "Sandbox violation: path '{}' is outside app storage",
+            resolved.display()
+        ))
+    }
+}
+
+fn js_err(msg: impl Into<String>) -> boa_engine::JsError {
+    JsNativeError::error().with_message(msg.into()).into()
+}
+
+fn arg_str(args: &[JsValue], idx: usize, ctx: &mut Context) -> JsResult<String> {
+    Ok(args
+        .get_or_undefined(idx)
+        .to_string(ctx)?
+        .to_std_string_escaped())
+}
+
+fn host_read_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    let content = fs::read_to_string(&path)
+        .map_err(|e| js_err(format!("ENOENT/IO reading {}: {e}", path.display())))?;
+    Ok(JsValue::from(js_string!(content)))
+}
+
+fn host_write_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let content = arg_str(args, 1, ctx)?;
+    let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
+    }
+    fs::write(&path, content.as_bytes()).map_err(|e| js_err(e.to_string()))?;
+    Ok(JsValue::from(true))
+}
+
+fn host_append_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let content = arg_str(args, 1, ctx)?;
+    let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
+    }
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| js_err(e.to_string()))?;
+    f.write_all(content.as_bytes()).map_err(|e| js_err(e.to_string()))?;
+    Ok(JsValue::from(true))
+}
+
+fn host_rename(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let src_str = arg_str(args, 0, ctx)?;
+    let dst_str = arg_str(args, 1, ctx)?;
+    let (src, dst) = with_state(|s| {
+        Ok::<_, String>((
+            resolve_sandbox_path(s, &src_str)?,
+            resolve_sandbox_path(s, &dst_str)?,
+        ))
+    })
+    .map_err(js_err)?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
+    }
+    fs::rename(&src, &dst).map_err(|e| js_err(e.to_string()))?;
+    Ok(JsValue::from(true))
+}
+
+fn host_copy_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let src_str = arg_str(args, 0, ctx)?;
+    let dst_str = arg_str(args, 1, ctx)?;
+    let (src, dst) = with_state(|s| {
+        Ok::<_, String>((
+            resolve_sandbox_path(s, &src_str)?,
+            resolve_sandbox_path(s, &dst_str)?,
+        ))
+    })
+    .map_err(js_err)?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
+    }
+    fs::copy(&src, &dst).map_err(|e| js_err(e.to_string()))?;
+    Ok(JsValue::from(true))
+}
+
+fn host_exists(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let exists = with_state(|s| resolve_sandbox_path(s, &path_str))
+        .map(|p| p.exists())
+        .unwrap_or(false);
+    Ok(JsValue::from(exists))
+}
+
+fn host_readdir(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&path).map_err(|e| js_err(e.to_string()))? {
+        let entry = entry.map_err(|e| js_err(e.to_string()))?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    let json = serde_json::to_string(&names).map_err(|e| js_err(e.to_string()))?;
+    Ok(JsValue::from(js_string!(json)))
+}
+
+fn host_mkdir(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    fs::create_dir_all(&path).map_err(|e| js_err(e.to_string()))?;
+    Ok(JsValue::from(true))
+}
+
+fn host_unlink(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    if path.is_dir() {
+        fs::remove_dir_all(&path).map_err(|e| js_err(e.to_string()))?;
+    } else if path.exists() {
+        fs::remove_file(&path).map_err(|e| js_err(e.to_string()))?;
+    }
+    Ok(JsValue::from(true))
+}
+
+fn host_stat(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    let meta = fs::metadata(&path).map_err(|e| js_err(e.to_string()))?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let json = serde_json::json!({
+        "size": meta.len(),
+        "mtimeMs": mtime_ms,
+        "isFile": meta.is_file(),
+        "isDirectory": meta.is_dir(),
+    })
+    .to_string();
+    Ok(JsValue::from(js_string!(json)))
+}
+
+fn host_sha256(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let data = arg_str(args, 0, ctx)?;
+    let mut hasher = Sha256::new();
+    hasher.update(data.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(JsValue::from(js_string!(hex)))
+}
+
+fn host_random_uuid(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    let mut bytes = [0u8; 16];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut bytes);
+    } else {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(42);
+        let seq = with_state(|s| {
+            s.uuid_seq = s.uuid_seq.wrapping_add(1);
+            s.uuid_seq
+        });
+        bytes[..8].copy_from_slice(&(nanos as u64).to_le_bytes());
+        bytes[8..].copy_from_slice(&seq.to_le_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let uuid = format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    );
+    Ok(JsValue::from(js_string!(uuid)))
+}
+
+fn read_proc_meminfo() -> (u64, u64) {
+    let Ok(text) = fs::read_to_string("/proc/meminfo") else {
+        return (8 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
+    };
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        }
+    }
+    (total_kb * 1024, avail_kb * 1024)
+}
+
+fn read_proc_self_status() -> (u64, u64) {
+    let Ok(text) = fs::read_to_string("/proc/self/status") else {
+        return (0, 1);
+    };
+    let mut rss_kb = 0u64;
+    let mut threads = 1u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("Threads:") {
+            threads = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(1);
+        }
+    }
+    (rss_kb, threads)
+}
+
+fn host_os_info(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    let (totalmem, freemem) = read_proc_meminfo();
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "5.15-android".to_string());
+    let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+    let (homedir, tmpdir, app_name, app_version, app_dir, user_data, docs_dir) = with_state(|s| {
+        (
+            s.files_dir.to_string_lossy().into_owned(),
+            s.cache_dir.to_string_lossy().into_owned(),
+            s.app_name.clone(),
+            s.app_version.clone(),
+            s.app_dir.to_string_lossy().into_owned(),
+            s.user_data_dir.to_string_lossy().into_owned(),
+            s.docs_dir.to_string_lossy().into_owned(),
+        )
+    });
+
+    let info = serde_json::json!({
+        "platform": "android",
+        "arch": "arm64",
+        "release": release,
+        "totalmem": totalmem,
+        "freemem": freemem,
+        "cpus": cpus,
+        "homedir": homedir,
+        "tmpdir": tmpdir,
+        "appName": app_name,
+        "appVersion": app_version,
+        "appDir": app_dir,
+        "userData": user_data,
+        "documents": docs_dir,
+    })
+    .to_string();
+    Ok(JsValue::from(js_string!(info)))
+}
+
+fn percent_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn host_set_window_config(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let json_str = arg_str(args, 0, ctx)?;
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
+        with_state(|s| {
+            if let Some(title) = val.get("title").and_then(|v| v.as_str()) {
+                if !title.is_empty() {
+                    s.window_cfg.title = title.to_string();
+                }
+            }
+            if let Some(bg) = val.get("backgroundColor").and_then(|v| v.as_str()) {
+                if !bg.is_empty() {
+                    s.window_cfg.background_color = bg.to_string();
+                }
+            }
+            if let Some(entry) = val.get("entryHtml").and_then(|v| v.as_str()) {
+                if !entry.is_empty() {
+                    let (raw_path, query) = match entry.split_once('?') {
+                        Some((p, q)) => (p, q.to_string()),
+                        None => (entry, String::new()),
+                    };
+                    let decoded = percent_decode(raw_path.strip_prefix("file://").unwrap_or(raw_path));
+                    let app_prefix = format!("{}/", s.app_dir.display());
+                    let clean = decoded
+                        .strip_prefix(&app_prefix)
+                        .unwrap_or(&decoded)
+                        .trim_start_matches("./")
+                        .trim_start_matches('/')
+                        .to_string();
+                    s.window_cfg.entry_html = clean;
+                    if !query.is_empty() {
+                        s.window_cfg.entry_query = query;
+                    }
+                }
+            }
+            if let Some(preload) = val.get("preloadScript").and_then(|v| v.as_str()) {
+                if !preload.is_empty() {
+                    let app_prefix = format!("{}/", s.app_dir.display());
+                    let clean = preload
+                        .strip_prefix(&app_prefix)
+                        .unwrap_or(preload)
+                        .trim_start_matches("./")
+                        .trim_start_matches('/')
+                        .to_string();
+                    s.window_cfg.preload_script = Some(clean);
+                }
+            }
+            if let Some(w) = val.get("width").and_then(|v| v.as_u64()) {
+                s.window_cfg.width = w as u32;
+            }
+            if let Some(h) = val.get("height").and_then(|v| v.as_u64()) {
+                s.window_cfg.height = h as u32;
+            }
+        });
+    }
+    Ok(JsValue::from(true))
+}
+
+fn host_push_renderer_event(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let channel = arg_str(args, 0, ctx)?;
+    let args_json = arg_str(args, 1, ctx)?;
+    let parsed: serde_json::Value = serde_json::from_str(&args_json).unwrap_or(serde_json::json!([]));
+    with_state(|s| {
+        if let Ok(mut q) = s.renderer_events.lock() {
+            q.push(RendererEvent {
+                channel,
+                args: parsed,
+            });
+            s.has_renderer_events.store(true, Ordering::Release);
+        }
+    });
+    Ok(JsValue::from(true))
+}
+
+fn host_set_ipc_result(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let req_id = args.get_or_undefined(0).to_number(ctx)? as u64;
+    let ok = args.get_or_undefined(1).to_boolean();
+    let payload_str = arg_str(args, 2, ctx)?;
+
+    let tx_opt = with_state(|s| s.pending_ipc.remove(&req_id));
+    if let Some(tx) = tx_opt {
+        let resp = if ok {
+            let data = serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null);
+            IpcResponse {
+                ok: true,
+                data,
+                error: None,
+                duration_us: 0,
+            }
+        } else {
+            IpcResponse {
+                ok: false,
+                data: serde_json::Value::Null,
+                error: Some(payload_str),
+                duration_us: 0,
+            }
+        };
+        let _ = tx.send(resp);
+    }
+    Ok(JsValue::from(true))
+}
+
+fn host_clipboard_read(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    let text = with_state(|s| s.clipboard_text.clone());
+    Ok(JsValue::from(js_string!(text)))
+}
+
+fn host_clipboard_write(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let text = arg_str(args, 0, ctx)?;
+    with_state(|s| s.clipboard_text = text);
+    Ok(JsValue::from(true))
+}
+
+fn host_telemetry(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    let json = serde_json::to_string(&runtime_get_telemetry()).unwrap_or_else(|_| "{}".into());
+    Ok(JsValue::from(js_string!(json)))
+}
+
+fn host_log(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let level = arg_str(args, 0, ctx)?;
+    let msg = arg_str(args, 1, ctx)?;
+    android_log(&level, &msg);
+    Ok(JsValue::undefined())
+}
+
+fn host_schedule_timer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = args.get_or_undefined(0).to_number(ctx)? as u64;
+    let delay_ms = args.get_or_undefined(1).to_number(ctx).unwrap_or(0.0).max(0.0) as u64;
+    let repeat = args.get_or_undefined(2).to_boolean();
+    let dur = Duration::from_millis(delay_ms);
+    let fire_at = Instant::now() + dur;
+    with_state(|s| {
+        s.timers.retain(|t| t.id != id);
+        s.timers.push(TimerEntry {
+            id,
+            fire_at,
+            interval: if repeat {
+                Some(Duration::from_millis(delay_ms.max(1)))
+            } else {
+                None
+            },
+        });
+    });
+    Ok(JsValue::from(true))
+}
+
+fn host_cancel_timer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = args.get_or_undefined(0).to_number(ctx)? as u64;
+    with_state(|s| s.timers.retain(|t| t.id != id));
+    Ok(JsValue::from(true))
+}
+
+fn host_zlib_transform(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let mode = arg_str(args, 0, ctx)?;
+    let b64_in = arg_str(args, 1, ctx)?;
+    let input = base64::engine::general_purpose::STANDARD
+        .decode(b64_in.as_bytes())
+        .map_err(|e| js_err(format!("zlib base64 decode error: {e}")))?;
+
+    let out: Vec<u8> = match mode.as_str() {
+        "gzip" => {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&input).map_err(|e| js_err(e.to_string()))?;
+            enc.finish().map_err(|e| js_err(e.to_string()))?
+        }
+        "gunzip" => {
+            let mut dec = GzDecoder::new(input.as_slice());
+            let mut v = Vec::new();
+            dec.read_to_end(&mut v).map_err(|e| js_err(e.to_string()))?;
+            v
+        }
+        "deflate" => {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&input).map_err(|e| js_err(e.to_string()))?;
+            enc.finish().map_err(|e| js_err(e.to_string()))?
+        }
+        "inflate" => {
+            let mut dec = ZlibDecoder::new(input.as_slice());
+            let mut v = Vec::new();
+            dec.read_to_end(&mut v).map_err(|e| js_err(e.to_string()))?;
+            v
+        }
+        "deflateRaw" => {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&input).map_err(|e| js_err(e.to_string()))?;
+            enc.finish().map_err(|e| js_err(e.to_string()))?
+        }
+        "inflateRaw" => {
+            let mut dec = DeflateDecoder::new(input.as_slice());
+            let mut v = Vec::new();
+            dec.read_to_end(&mut v).map_err(|e| js_err(e.to_string()))?;
+            v
+        }
+        _ => return Err(js_err(format!("Unsupported zlib mode: {mode}"))),
+    };
+
+    let b64_out = base64::engine::general_purpose::STANDARD.encode(&out);
+    Ok(JsValue::from(js_string!(b64_out)))
+}
+
+fn host_sqlite_open(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    require_cap("sqlite").map_err(js_err)?;
+    let raw_path = arg_str(args, 0, ctx)?;
+    let db_path = if raw_path == ":memory:" {
+        ":memory:".to_string()
+    } else {
+        let p = with_state(|s| resolve_sandbox_path(s, &raw_path)).map_err(js_err)?;
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        p.to_string_lossy().into_owned()
+    };
+    let id = adapters::sqlite_open(&db_path).map_err(js_err)?;
+    Ok(JsValue::from(id))
+}
+
+fn host_sqlite_exec(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    require_cap("sqlite").map_err(js_err)?;
+    let db_id = args.get_or_undefined(0).to_number(ctx)? as i32;
+    let sql = arg_str(args, 1, ctx)?;
+    adapters::sqlite_exec(db_id, &sql).map_err(js_err)?;
+    Ok(JsValue::from(true))
+}
+
+fn host_sqlite_run(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    require_cap("sqlite").map_err(js_err)?;
+    let db_id = args.get_or_undefined(0).to_number(ctx)? as i32;
+    let sql = arg_str(args, 1, ctx)?;
+    let params_json = arg_str(args, 2, ctx)?;
+    let json = adapters::sqlite_run(db_id, &sql, &params_json).map_err(js_err)?;
+    Ok(JsValue::from(js_string!(json)))
+}
+
+fn host_sqlite_query(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    require_cap("sqlite").map_err(js_err)?;
+    let db_id = args.get_or_undefined(0).to_number(ctx)? as i32;
+    let sql = arg_str(args, 1, ctx)?;
+    let params_json = arg_str(args, 2, ctx)?;
+    let json = adapters::sqlite_query(db_id, &sql, &params_json).map_err(js_err)?;
+    Ok(JsValue::from(js_string!(json)))
+}
+
+fn host_sqlite_close(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    require_cap("sqlite").map_err(js_err)?;
+    let db_id = args.get_or_undefined(0).to_number(ctx)? as i32;
+    adapters::sqlite_close(db_id);
+    Ok(JsValue::from(true))
+}
+
+fn host_keytar_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    require_cap("keytar").map_err(js_err)?;
+    let service = arg_str(args, 0, ctx)?;
+    let account = arg_str(args, 1, ctx)?;
+    let password = arg_str(args, 2, ctx)?;
+    adapters::keytar_set(&service, &account, &password).map_err(js_err)?;
+    Ok(JsValue::from(true))
+}
+
+fn host_keytar_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    require_cap("keytar").map_err(js_err)?;
+    let service = arg_str(args, 0, ctx)?;
+    let account = arg_str(args, 1, ctx)?;
+    match adapters::keytar_get(&service, &account).map_err(js_err)? {
+        Some(pw) => Ok(JsValue::from(js_string!(pw))),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn host_keytar_delete(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    require_cap("keytar").map_err(js_err)?;
+    let service = arg_str(args, 0, ctx)?;
+    let account = arg_str(args, 1, ctx)?;
+    let deleted = adapters::keytar_delete(&service, &account).map_err(js_err)?;
+    Ok(JsValue::from(deleted))
+}
+
+fn host_pty_spawn(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    require_cap("pty").map_err(js_err)?;
+    let shell = arg_str(args, 0, ctx)?;
+    let args_json = arg_str(args, 1, ctx)?;
+    let cwd = arg_str(args, 2, ctx)?;
+    let cols = args.get_or_undefined(3).to_number(ctx).unwrap_or(80.0) as u16;
+    let rows = args.get_or_undefined(4).to_number(ctx).unwrap_or(24.0) as u16;
+
+    let parsed_args: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
+    let (home_dir, tmp_dir, resolved_cwd, tx) = with_state(|s| {
+        let target_cwd = if cwd.is_empty() {
+            s.files_dir.to_string_lossy().into_owned()
+        } else {
+            resolve_sandbox_path(s, &cwd)
+                .unwrap_or_else(|_| s.files_dir.clone())
+                .to_string_lossy()
+                .into_owned()
+        };
+        (
+            s.files_dir.to_string_lossy().into_owned(),
+            s.cache_dir.to_string_lossy().into_owned(),
+            target_cwd,
+            s.cmd_tx.clone(),
+        )
+    });
+
+    let (id, pid) = pty::spawn_pty(
+        &shell,
+        &parsed_args,
+        &resolved_cwd,
+        &home_dir,
+        &tmp_dir,
+        cols,
+        rows,
+        move |ev| match ev {
+            pty::PtyEvent::Data { id, data } => {
+                let _ = tx.send(RuntimeCmd::PtyData { id, data });
+            }
+            pty::PtyEvent::Exit { id, exit_code } => {
+                let _ = tx.send(RuntimeCmd::PtyExit { id, exit_code });
+            }
+        },
+    )
+    .map_err(js_err)?;
+
+    let out = serde_json::json!({ "id": id, "pid": pid }).to_string();
+    Ok(JsValue::from(js_string!(out)))
+}
+
+fn host_pty_write(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    require_cap("pty").map_err(js_err)?;
+    let id = args.get_or_undefined(0).to_number(ctx)? as u32;
+    let data = arg_str(args, 1, ctx)?;
+    pty::pty_write(id, &data).map_err(js_err)?;
+    Ok(JsValue::from(true))
+}
+
+fn host_pty_resize(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    require_cap("pty").map_err(js_err)?;
+    let id = args.get_or_undefined(0).to_number(ctx)? as u32;
+    let cols = args.get_or_undefined(1).to_number(ctx)? as u16;
+    let rows = args.get_or_undefined(2).to_number(ctx)? as u16;
+    pty::pty_resize(id, cols, rows).map_err(js_err)?;
+    Ok(JsValue::from(true))
+}
+
+fn host_pty_kill(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    require_cap("pty").map_err(js_err)?;
+    let id = args.get_or_undefined(0).to_number(ctx)? as u32;
+    pty::pty_kill(id).map_err(js_err)?;
+    Ok(JsValue::from(true))
+}
+
+fn register_host_bindings(ctx: &mut Context) -> JsResult<()> {
+    let e2a = ObjectInitializer::new(ctx)
+        .function(NativeFunction::from_fn_ptr(host_read_file), js_string!("readFile"), 1)
+        .function(NativeFunction::from_fn_ptr(host_write_file), js_string!("writeFile"), 2)
+        .function(NativeFunction::from_fn_ptr(host_append_file), js_string!("appendFile"), 2)
+        .function(NativeFunction::from_fn_ptr(host_rename), js_string!("rename"), 2)
+        .function(NativeFunction::from_fn_ptr(host_copy_file), js_string!("copyFile"), 2)
+        .function(NativeFunction::from_fn_ptr(host_exists), js_string!("exists"), 1)
+        .function(NativeFunction::from_fn_ptr(host_readdir), js_string!("readdir"), 1)
+        .function(NativeFunction::from_fn_ptr(host_mkdir), js_string!("mkdir"), 1)
+        .function(NativeFunction::from_fn_ptr(host_unlink), js_string!("unlink"), 1)
+        .function(NativeFunction::from_fn_ptr(host_stat), js_string!("stat"), 1)
+        .function(NativeFunction::from_fn_ptr(host_sha256), js_string!("sha256"), 1)
+        .function(NativeFunction::from_fn_ptr(host_random_uuid), js_string!("randomUuid"), 0)
+        .function(NativeFunction::from_fn_ptr(host_os_info), js_string!("osInfo"), 0)
+        .function(NativeFunction::from_fn_ptr(host_set_window_config), js_string!("setWindowConfig"), 1)
+        .function(NativeFunction::from_fn_ptr(host_push_renderer_event), js_string!("pushRendererEvent"), 2)
+        .function(NativeFunction::from_fn_ptr(host_set_ipc_result), js_string!("setIpcResult"), 3)
+        .function(NativeFunction::from_fn_ptr(host_clipboard_read), js_string!("clipboardRead"), 0)
+        .function(NativeFunction::from_fn_ptr(host_clipboard_write), js_string!("clipboardWrite"), 1)
+        .function(NativeFunction::from_fn_ptr(host_telemetry), js_string!("telemetry"), 0)
+        .function(NativeFunction::from_fn_ptr(host_log), js_string!("log"), 2)
+        .function(NativeFunction::from_fn_ptr(host_schedule_timer), js_string!("scheduleTimer"), 3)
+        .function(NativeFunction::from_fn_ptr(host_cancel_timer), js_string!("cancelTimer"), 1)
+        .function(NativeFunction::from_fn_ptr(host_zlib_transform), js_string!("zlibTransform"), 2)
+        .function(NativeFunction::from_fn_ptr(host_sqlite_open), js_string!("sqliteOpen"), 1)
+        .function(NativeFunction::from_fn_ptr(host_sqlite_exec), js_string!("sqliteExec"), 2)
+        .function(NativeFunction::from_fn_ptr(host_sqlite_run), js_string!("sqliteRun"), 3)
+        .function(NativeFunction::from_fn_ptr(host_sqlite_query), js_string!("sqliteQuery"), 3)
+        .function(NativeFunction::from_fn_ptr(host_sqlite_close), js_string!("sqliteClose"), 1)
+        .function(NativeFunction::from_fn_ptr(host_keytar_set), js_string!("keytarSet"), 3)
+        .function(NativeFunction::from_fn_ptr(host_keytar_get), js_string!("keytarGet"), 2)
+        .function(NativeFunction::from_fn_ptr(host_keytar_delete), js_string!("keytarDelete"), 2)
+        .function(NativeFunction::from_fn_ptr(host_pty_spawn), js_string!("ptySpawn"), 5)
+        .function(NativeFunction::from_fn_ptr(host_pty_write), js_string!("ptyWrite"), 2)
+        .function(NativeFunction::from_fn_ptr(host_pty_resize), js_string!("ptyResize"), 3)
+        .function(NativeFunction::from_fn_ptr(host_pty_kill), js_string!("ptyKill"), 1)
+        .build();
+
+    ctx.register_global_property(js_string!("__e2a"), e2a, Attribute::all())?;
+    Ok(())
+}
+
+fn source_looks_esm(src: &str) -> bool {
+    src.contains("import.meta")
+        || src.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("import ")
+                || t.starts_with("import{")
+                || t.starts_with("import*")
+                || t.starts_with("export ")
+                || t.starts_with("export{")
+        })
+}
+
+pub struct BoaMainEngine {
+    ctx: Option<Context>,
+}
+
+impl BoaMainEngine {
+    pub fn new() -> Self {
+        Self { ctx: None }
+    }
+}
+
+impl JsMainEngine for BoaMainEngine {
+    fn init(
+        &mut self,
+        files_dir: PathBuf,
+        cache_dir: PathBuf,
+        app_dir: PathBuf,
+        main_script_rel: String,
+        app_name: String,
+        app_version: String,
+        allowed_caps_json: String,
+    ) -> WindowConfig {
+        let user_data_dir = files_dir.join("userData");
+        let docs_dir = files_dir.join("documents");
+        let _ = fs::create_dir_all(&user_data_dir);
+        let _ = fs::create_dir_all(&docs_dir);
+        let _ = fs::create_dir_all(&cache_dir);
+
+        let parsed_caps: Vec<String> = serde_json::from_str(&allowed_caps_json).unwrap_or_default();
+        let allowed_caps: HashSet<String> = parsed_caps.into_iter().collect();
+
+        let init_cfg = WindowConfig {
+            ok: true,
+            title: app_name.clone(),
+            entry_html: String::new(),
+            entry_query: String::new(),
+            preload_script: None,
+            background_color: "#0b0e14".into(),
+            width: 1200,
+            height: 800,
+            error: None,
+        };
+
+        with_state(|s| {
+            s.files_dir = files_dir.clone();
+            s.cache_dir = cache_dir.clone();
+            s.app_dir = app_dir.clone();
+            s.user_data_dir = user_data_dir;
+            s.docs_dir = docs_dir;
+            s.app_name = app_name;
+            s.app_version = app_version;
+            s.allowed_caps = allowed_caps;
+            s.window_cfg = init_cfg;
+            s.timers.clear();
+        });
+
+        let loader = Rc::new(E2AModuleLoader::new(app_dir.clone()));
+        let mut ctx = match Context::builder().module_loader(loader.clone()).build() {
+            Ok(c) => c,
+            Err(e) => {
+                let mut cfg = with_state(|s| s.window_cfg.clone());
+                cfg.ok = false;
+                cfg.error = Some(format!("Boa context build error: {e}"));
+                return cfg;
+            }
+        };
+
+        let result: Result<(), String> = (|| {
+            register_host_bindings(&mut ctx).map_err(|e| format!("Host bind error: {e}"))?;
+            ctx.eval(Source::from_bytes(bootstrap::JS_BOOTSTRAP.as_bytes()))
+                .map_err(|e| format!("Bootstrap eval error: {e}"))?;
+
+            let main_rel = main_script_rel.trim_start_matches("./");
+            let main_full = app_dir.join(main_rel);
+            let main_bytes = fs::read(&main_full)
+                .map_err(|e| format!("Failed reading main script {}: {e}", main_full.display()))?;
+            let raw_main_code = String::from_utf8_lossy(&main_bytes);
+
+            let pkg_is_esm = fs::read_to_string(app_dir.join("package.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|s| s == "module"))
+                .unwrap_or(false);
+
+            let main_dir = main_full
+                .parent()
+                .unwrap_or(&app_dir)
+                .to_string_lossy()
+                .into_owned();
+            let main_file = main_full.to_string_lossy().into_owned();
+
+            let setup_globals = format!(
+                "globalThis.__dirname = {}; globalThis.__filename = {}; globalThis.__e2aMainRequire = globalThis.__e2aMakeRequire(globalThis.__dirname);",
+                serde_json::to_string(&main_dir).unwrap(),
+                serde_json::to_string(&main_file).unwrap(),
+            );
+            ctx.eval(Source::from_bytes(setup_globals.as_bytes()))
+                .map_err(|e| format!("Global setup error: {e}"))?;
+
+            let use_esm = !main_rel.ends_with(".cjs")
+                && (pkg_is_esm || main_rel.ends_with(".mjs") || source_looks_esm(&raw_main_code));
+
+            if use_esm {
+                let source = Source::from_reader(Cursor::new(main_bytes), Some(&main_full));
+                let module = Module::parse(source, None, &mut ctx)
+                    .map_err(|e| format!("ESM parse error: {e}"))?;
+                loader.cache_module(format!("file:{}", main_full.display()), module.clone());
+                let promise = module.load_link_evaluate(&mut ctx);
+                ctx.run_jobs();
+                match promise.state() {
+                    PromiseState::Fulfilled(_) => {}
+                    PromiseState::Rejected(err) => {
+                        let js_err_obj = JsError::from_opaque(err);
+                        return Err(format!("main.js ESM error: {js_err_obj}"));
+                    }
+                    PromiseState::Pending => {
+                        return Err("main.js ESM evaluation remained pending".into());
+                    }
+                }
+            } else {
+                let wrapped = format!(
+                    "(function(exports, require, module, __filename, __dirname) {{\n{raw_main_code}\n}})(globalThis.module.exports, globalThis.__e2aMainRequire, globalThis.module, globalThis.__filename, globalThis.__dirname);"
+                );
+                ctx.eval(Source::from_bytes(wrapped.as_bytes()))
+                    .map_err(|e| format!("main.js error: {e}"))?;
+                ctx.run_jobs();
+            }
+            Ok(())
+        })();
+
+        let mut cfg = with_state(|s| s.window_cfg.clone());
+        if let Err(err) = result {
+            android_log("error", &err);
+            cfg.ok = false;
+            cfg.error = Some(err);
+        } else {
+            android_log(
+                "info",
+                &format!(
+                    "Initialized Electron main.js -> title='{}' entry='{}'",
+                    cfg.title, cfg.entry_html
+                ),
+            );
+        }
+        self.ctx = Some(ctx);
+        cfg
+    }
+
+    fn invoke_ipc(&mut self, channel: String, args_json: String) -> IpcResponse {
+        let Some(ref mut ctx) = self.ctx else {
+            return IpcResponse {
+                ok: false,
+                data: serde_json::Value::Null,
+                error: Some("Runtime not initialized".into()),
+                duration_us: 0,
+            };
+        };
+
+        let req_id = with_state(|s| {
+            let id = s.next_req_id;
+            s.next_req_id += 1;
+            id
+        });
+        let (res_tx, res_rx) = mpsc::channel();
+        with_state(|s| {
+            s.pending_ipc.insert(req_id, res_tx);
+        });
+
+        let call_js = format!(
+            "globalThis.__e2aInvoke({req_id}, {}, {});",
+            serde_json::to_string(&channel).unwrap_or_else(|_| "\"\"".into()),
+            serde_json::to_string(&args_json).unwrap_or_else(|_| "\"[]\"".into()),
+        );
+
+        if let Err(e) = ctx.eval(Source::from_bytes(call_js.as_bytes())) {
+            with_state(|s| s.pending_ipc.remove(&req_id));
+            return IpcResponse {
+                ok: false,
+                data: serde_json::Value::Null,
+                error: Some(format!("IPC eval error: {e}")),
+                duration_us: 0,
+            };
+        }
+
+        ctx.run_jobs();
+
+        match res_rx.try_recv() {
+            Ok(r) => r,
+            Err(_) => {
+                with_state(|s| s.pending_ipc.remove(&req_id));
+                IpcResponse {
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: Some(format!(
+                        "IPC handler for '{channel}' did not settle synchronously in microtask queue"
+                    )),
+                    duration_us: 0,
+                }
+            }
+        }
+    }
+
+    fn send_ipc(&mut self, channel: String, args_json: String) {
+        if let Some(ref mut ctx) = self.ctx {
+            let call_js = format!(
+                "globalThis.__e2aSend({}, {});",
+                serde_json::to_string(&channel).unwrap_or_else(|_| "\"\"".into()),
+                serde_json::to_string(&args_json).unwrap_or_else(|_| "\"[]\"".into()),
+            );
+            if let Err(e) = ctx.eval(Source::from_bytes(call_js.as_bytes())) {
+                android_log("error", &format!("ipcMain.on error: {e}"));
+            }
+            ctx.run_jobs();
+        }
+    }
+
+    fn tick_timers(&mut self, expired_ids: Vec<u64>) {
+        if expired_ids.is_empty() {
+            return;
+        }
+        if let Some(ref mut ctx) = self.ctx {
+            let json = serde_json::to_string(&expired_ids).unwrap_or_else(|_| "[]".into());
+            let call_js = format!("globalThis.__e2aFireTimers && globalThis.__e2aFireTimers({json});");
+            if let Err(e) = ctx.eval(Source::from_bytes(call_js.as_bytes())) {
+                android_log("error", &format!("timer tick error: {e}"));
+            }
+            ctx.run_jobs();
+        }
+    }
+
+    fn on_pty_data(&mut self, id: u32, data: String) {
+        if let Some(ref mut ctx) = self.ctx {
+            let call_js = format!(
+                "globalThis.__e2aPtyData && globalThis.__e2aPtyData({id}, {});",
+                serde_json::to_string(&data).unwrap_or_else(|_| "\"\"".into()),
+            );
+            let _ = ctx.eval(Source::from_bytes(call_js.as_bytes()));
+            ctx.run_jobs();
+        }
+    }
+
+    fn on_pty_exit(&mut self, id: u32, exit_code: i32) {
+        if let Some(ref mut ctx) = self.ctx {
+            let call_js =
+                format!("globalThis.__e2aPtyExit && globalThis.__e2aPtyExit({id}, {exit_code});");
+            let _ = ctx.eval(Source::from_bytes(call_js.as_bytes()));
+            ctx.run_jobs();
+        }
+    }
+}
+
+fn collect_due_timers() -> Vec<u64> {
+    WORKER_STATE.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let Some(st) = opt.as_mut() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let mut due = Vec::new();
+        let mut retained = Vec::with_capacity(st.timers.len());
+        for mut t in st.timers.drain(..) {
+            if t.fire_at <= now {
+                due.push(t.id);
+                if let Some(iv) = t.interval {
+                    t.fire_at = now + iv;
+                    retained.push(t);
+                }
+            } else {
+                retained.push(t);
+            }
+        }
+        st.timers = retained;
+        due
+    })
+}
+
+fn next_timer_timeout() -> Option<Duration> {
+    WORKER_STATE.with(|cell| {
+        let opt = cell.borrow();
+        let st = opt.as_ref()?;
+        let now = Instant::now();
+        st.timers
+            .iter()
+            .map(|t| t.fire_at.saturating_duration_since(now))
+            .min()
+    })
+}
+
+fn run_worker_loop(
+    cmd_rx: mpsc::Receiver<RuntimeCmd>,
+    cmd_tx: mpsc::Sender<RuntimeCmd>,
+    renderer_events: Arc<Mutex<Vec<RendererEvent>>>,
+    has_renderer_events: Arc<AtomicBool>,
+) {
+    WORKER_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(WorkerState {
+            files_dir: PathBuf::new(),
+            cache_dir: PathBuf::new(),
+            app_dir: PathBuf::new(),
+            user_data_dir: PathBuf::new(),
+            docs_dir: PathBuf::new(),
+            app_name: String::new(),
+            app_version: String::new(),
+            allowed_caps: HashSet::new(),
+            window_cfg: WindowConfig {
+                ok: false,
+                title: String::new(),
+                entry_html: String::new(),
+                entry_query: String::new(),
+                preload_script: None,
+                background_color: "#0b0e14".into(),
+                width: 1200,
+                height: 800,
+                error: None,
+            },
+            clipboard_text: String::new(),
+            pending_ipc: HashMap::new(),
+            timers: Vec::new(),
+            renderer_events: Arc::clone(&renderer_events),
+            has_renderer_events: Arc::clone(&has_renderer_events),
+            cmd_tx: cmd_tx.clone(),
+            next_req_id: 1,
+            uuid_seq: 1,
+        });
+    });
+
+    let mut engine = BoaMainEngine::new();
+
+    loop {
+        let due = collect_due_timers();
+        if !due.is_empty() {
+            engine.tick_timers(due);
+        }
+
+        let cmd_opt = match next_timer_timeout() {
+            Some(wait) => match cmd_rx.recv_timeout(wait) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match cmd_rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => break,
+            },
+        };
+
+        let Some(cmd) = cmd_opt else { continue };
+        match cmd {
+            RuntimeCmd::Init {
+                files_dir,
+                cache_dir,
+                app_dir,
+                main_script_rel,
+                app_name,
+                app_version,
+                allowed_caps_json,
+                reply,
+            } => {
+                let cfg = engine.init(
+                    files_dir,
+                    cache_dir,
+                    app_dir,
+                    main_script_rel,
+                    app_name,
+                    app_version,
+                    allowed_caps_json,
+                );
+                let _ = reply.send(cfg);
+            }
+            RuntimeCmd::InvokeIpc {
+                channel,
+                args_json,
+                reply,
+            } => {
+                let resp = engine.invoke_ipc(channel, args_json);
+                let _ = reply.send(resp);
+            }
+            RuntimeCmd::SendIpc { channel, args_json } => {
+                engine.send_ipc(channel, args_json);
+            }
+            RuntimeCmd::PtyData { id, data } => {
+                engine.on_pty_data(id, data);
+            }
+            RuntimeCmd::PtyExit { id, exit_code } => {
+                engine.on_pty_exit(id, exit_code);
+            }
+        }
+    }
+}
+
+pub fn runtime_init_with_caps(
+    files_dir: PathBuf,
+    cache_dir: PathBuf,
+    app_dir: PathBuf,
+    main_script_rel: String,
+    app_name: String,
+    app_version: String,
+    allowed_caps_json: String,
+) -> WindowConfig {
+    let bridge = ensure_bridge();
+    let (tx, rx) = mpsc::channel();
+    let _ = bridge.cmd_tx.send(RuntimeCmd::Init {
+        files_dir,
+        cache_dir,
+        app_dir,
+        main_script_rel,
+        app_name,
+        app_version,
+        allowed_caps_json,
+        reply: tx,
+    });
+    rx.recv().unwrap_or_else(|e| WindowConfig {
+        ok: false,
+        title: "Error".into(),
+        entry_html: "index.html".into(),
+        entry_query: String::new(),
+        preload_script: None,
+        background_color: "#0b0e14".into(),
+        width: 1200,
+        height: 800,
+        error: Some(format!("Worker channel closed: {e}")),
+    })
+}
+
+pub fn runtime_init(
+    files_dir: PathBuf,
+    cache_dir: PathBuf,
+    app_dir: PathBuf,
+    main_script_rel: String,
+    app_name: String,
+    app_version: String,
+) -> WindowConfig {
+    runtime_init_with_caps(
+        files_dir,
+        cache_dir,
+        app_dir,
+        main_script_rel,
+        app_name,
+        app_version,
+        "[]".into(),
+    )
+}
+
+pub fn runtime_invoke_ipc(channel: String, args_json: String) -> IpcResponse {
+    let bridge = ensure_bridge();
+    let started = Instant::now();
+    let (tx, rx) = mpsc::channel();
+    let _ = bridge.cmd_tx.send(RuntimeCmd::InvokeIpc {
+        channel,
+        args_json,
+        reply: tx,
+    });
+    let mut resp = rx.recv().unwrap_or_else(|e| IpcResponse {
+        ok: false,
+        data: serde_json::Value::Null,
+        error: Some(format!("IPC channel error: {e}")),
+        duration_us: 0,
+    });
+    let elapsed_us = started.elapsed().as_micros().max(1) as u64;
+    resp.duration_us = elapsed_us;
+    bridge.ipc_count.fetch_add(1, Ordering::Relaxed);
+    bridge.total_ipc_us.fetch_add(elapsed_us, Ordering::Relaxed);
+    bridge.last_ipc_us.store(elapsed_us, Ordering::Relaxed);
+    resp
+}
+
+pub fn runtime_send_ipc(channel: String, args_json: String) {
+    let bridge = ensure_bridge();
+    let _ = bridge.cmd_tx.send(RuntimeCmd::SendIpc { channel, args_json });
+}
+
+pub fn runtime_has_renderer_events() -> bool {
+    ensure_bridge().has_renderer_events.load(Ordering::Acquire)
+}
+
+pub fn runtime_drain_renderer_events() -> Vec<RendererEvent> {
+    let bridge = ensure_bridge();
+    bridge.has_renderer_events.store(false, Ordering::Release);
+    if let Ok(mut q) = bridge.renderer_events.lock() {
+        std::mem::take(&mut *q)
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn runtime_get_telemetry() -> TelemetrySnapshot {
+    let bridge = ensure_bridge();
+    let (rss_kb, threads) = read_proc_self_status();
+    let count = bridge.ipc_count.load(Ordering::Relaxed);
+    let total = bridge.total_ipc_us.load(Ordering::Relaxed);
+    let last = bridge.last_ipc_us.load(Ordering::Relaxed);
+    let avg = if count > 0 { total / count } else { 0 };
+    TelemetrySnapshot {
+        engine: "Rust + Boa TC39 ESM (Zero-Node)".into(),
+        vm_rss_kb: rss_kb,
+        threads,
+        uptime_ms: bridge.start_instant.elapsed().as_millis() as u64,
+        ipc_count: count,
+        avg_ipc_us: avg,
+        last_ipc_us: last,
+        total_ipc_us: total,
+    }
+}
+
+fn get_jstring(env: &mut JNIEnv, s: &JString) -> String {
+    env.get_string(s)
+        .map(|js| js.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
+    env.new_string(s)
+        .expect("couldn't create java string")
+        .into_raw()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_electron2apk_runtime_RustBridge_nativeInit(
+    mut env: JNIEnv,
+    _class: JClass,
+    files_dir: JString,
+    cache_dir: JString,
+    app_dir: JString,
+    main_script_rel: JString,
+    app_name: JString,
+    app_version: JString,
+    allowed_caps_json: JString,
+) -> jstring {
+    adapters::init_jni_adapters(&mut env);
+    let cfg = runtime_init_with_caps(
+        PathBuf::from(get_jstring(&mut env, &files_dir)),
+        PathBuf::from(get_jstring(&mut env, &cache_dir)),
+        PathBuf::from(get_jstring(&mut env, &app_dir)),
+        get_jstring(&mut env, &main_script_rel),
+        get_jstring(&mut env, &app_name),
+        get_jstring(&mut env, &app_version),
+        get_jstring(&mut env, &allowed_caps_json),
+    );
+    let json = serde_json::to_string(&cfg)
+        .unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"Serialization error: {e}"}}"#));
+    to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_electron2apk_runtime_RustBridge_nativeInvokeIpc(
+    mut env: JNIEnv,
+    _class: JClass,
+    channel: JString,
+    args_json: JString,
+) -> jstring {
+    let ch = get_jstring(&mut env, &channel);
+    let args = get_jstring(&mut env, &args_json);
+    let resp = runtime_invoke_ipc(ch, args);
+    let json = serde_json::to_string(&resp)
+        .unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"Serialization error: {e}"}}"#));
+    to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_electron2apk_runtime_RustBridge_nativeSendIpc(
+    mut env: JNIEnv,
+    _class: JClass,
+    channel: JString,
+    args_json: JString,
+) {
+    let ch = get_jstring(&mut env, &channel);
+    let args = get_jstring(&mut env, &args_json);
+    runtime_send_ipc(ch, args);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_electron2apk_runtime_RustBridge_nativeHasRendererEvents(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    if runtime_has_renderer_events() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_electron2apk_runtime_RustBridge_nativeDrainRendererEvents(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let events = runtime_drain_renderer_events();
+    let json = serde_json::to_string(&events).unwrap_or_else(|_| "[]".into());
+    to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_electron2apk_runtime_RustBridge_nativeGetTelemetry(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let snap = runtime_get_telemetry();
+    let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+    to_jstring(&mut env, &json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn native_esm_live_bindings_circular_adapters_and_timers() {
+        let dir = tempdir().unwrap();
+        let files_dir = dir.path().join("files");
+        let cache_dir = dir.path().join("cache");
+        let app_dir = dir.path().join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("package.json"),
+            r#"{"name":"esm-test","type":"module","main":"main.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("counter.js"),
+            r#"
+            export let count = 1;
+            export function inc() { count += 1; return count; }
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("circ_a.js"),
+            r#"
+            import { bVal } from './circ_b.js';
+            export const aVal = 'A';
+            export function readB() { return bVal(); }
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("circ_b.js"),
+            r#"
+            import { aVal } from './circ_a.js';
+            export function bVal() { return 'B+' + aVal; }
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("main.js"),
+            r#"
+            import { app, BrowserWindow, ipcMain } from 'electron';
+            import fs from 'node:fs';
+            import path from 'node:path';
+            import zlib from 'node:zlib';
+            import { DatabaseSync } from 'node:sqlite';
+            import keytar from 'keytar';
+            import { count, inc } from './counter.js';
+            import { readB } from './circ_a.js';
+
+            const before = count;
+            inc();
+            const after = count;
+
+            let timerFired = false;
+            setTimeout(() => { timerFired = true; }, 15);
+
+            app.whenReady().then(() => {
+              const win = new BrowserWindow({
+                width: 1000,
+                height: 700,
+                title: 'ESM Test App',
+                webPreferences: { preload: path.join(__dirname, 'preload.js') }
+              });
+              win.loadFile(path.join(__dirname, 'renderer/index.html'));
+              win.webContents.send('boot:ready', { meta: import.meta.url });
+            });
+
+            ipcMain.handle('selftest', async () => {
+              const db = new DatabaseSync(':memory:');
+              db.exec('CREATE TABLE t (x TEXT)');
+              db.prepare('INSERT INTO t VALUES (?)').run('hello');
+              const rows = db.prepare('SELECT * FROM t').all();
+
+              await keytar.setPassword('voltpad', 'user', 's3cr3t');
+              const secret = await keytar.getPassword('voltpad', 'user');
+
+              const gz = zlib.gzipSync(Buffer.from('rust-zlib-ok', 'utf8'));
+              const gunz = zlib.gunzipSync(gz).toString('utf8');
+              const hexCheck = Buffer.from('6869', 'hex').toString('utf8');
+
+              const target = path.join(app.getPath('userData'), 'hello.txt');
+              fs.writeFileSync(target, 'ok');
+
+              return {
+                liveBefore: before,
+                liveAfter: after,
+                circular: readB(),
+                metaUrl: import.meta.url,
+                sqliteRows: rows.length,
+                secret,
+                gunz,
+                hexCheck,
+                timerFired,
+                fsOk: fs.readFileSync(target, 'utf8'),
+              };
+            });
+            "#,
+        )
+        .unwrap();
+
+        let cfg = runtime_init(
+            files_dir,
+            cache_dir,
+            app_dir,
+            "main.js".into(),
+            "ESM Test".into(),
+            "1.0.0".into(),
+        );
+        assert!(cfg.ok, "init failed: {:?}", cfg.error);
+        assert_eq!(cfg.title, "ESM Test App");
+        assert_eq!(cfg.entry_html, "renderer/index.html");
+
+        // Let the real 15ms timer fire on the Rust event loop
+        std::thread::sleep(Duration::from_millis(60));
+
+        let resp = runtime_invoke_ipc("selftest".into(), "[]".into());
+        assert!(resp.ok, "ipc failed: {:?}", resp.error);
+        assert_eq!(resp.data["liveBefore"], 1);
+        assert_eq!(resp.data["liveAfter"], 2);
+        assert_eq!(resp.data["circular"], "B+A");
+        assert!(resp.data["metaUrl"].as_str().unwrap().starts_with("file://"));
+        assert_eq!(resp.data["sqliteRows"], 1);
+        assert_eq!(resp.data["secret"], "s3cr3t");
+        assert_eq!(resp.data["gunz"], "rust-zlib-ok");
+        assert_eq!(resp.data["hexCheck"], "hi");
+        assert_eq!(resp.data["timerFired"], true);
+        assert_eq!(resp.data["fsOk"], "ok");
+    }
+}

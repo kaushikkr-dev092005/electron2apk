@@ -1,0 +1,11 @@
+# Rust build outputs & APK artifacts
+/target/
+/dist/
+*.apk
+*.asar
+*.dmg
+.DS_Store
+
+# Pre-populated Bionic micro-sysroot binaries (re-created by scripts/setup-sysroot.sh)
+/.android-sysroot/lib64/*.so
+/.android-sysroot/lib64/*.o

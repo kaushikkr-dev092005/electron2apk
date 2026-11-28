@@ -1,0 +1,8 @@
+{
+  "name": "voltpad",
+  "productName": "VoltPad",
+  "version": "1.1.0",
+  "type": "module",
+  "description": "Native ESM Desktop Electron Studio compiled to Android APK via electron2apk",
+  "main": "main.js"
+}
