@@ -98,7 +98,7 @@ jobs:
 
       - name: Verify no leaked local user paths
         run: |
-          if git grep -n -iE "file:///Users/|beingthepraveen"; then
+          if git grep -n -iE "file:///Users/|/Users/[^/]+/" -- ':!.github/workflows/ci.yml'; then
             echo "Found machine-local path leak in tracked files"
             exit 1
           fi
