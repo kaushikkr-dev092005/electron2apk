@@ -141,7 +141,8 @@ fn cmd_inspect(input: &PathBuf) -> Result<(), String> {
         resolve_input(input).map_err(|e| format!("Inspect error: {e}"))?;
 
     let stage_dir = std::env::temp_dir().join(format!(
-        "electron2apk-inspect-{}",
+        "electron2apk-inspect-{}-{}",
+        std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -269,7 +270,8 @@ fn cmd_conformance(suite: &Path, report_out: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed parsing Node.js JSON output: {e}"))?;
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "e2a-conformance-{}",
+        "e2a-conformance-{}-{}",
+        std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())

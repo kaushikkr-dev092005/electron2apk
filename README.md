@@ -36,25 +36,43 @@ Instead of shipping ~180 MB of Chromium and ~80 MB of Node.js/V8 inside every AP
 
 ---
 
-## Quick Start
+## Fresh Checkout Build (Apple Silicon macOS → Android `arm64-v8a`)
+
+### Supported Prerequisites
+- **Rust**: `rustup` toolchain with `aarch64-linux-android` target installed (`rustup target add aarch64-linux-android`)
+- **Host C Compiler**: Apple Xcode Command Line Tools (`xcode-select --install`, providing `clang` to build `scripts/unwind_stub.c`)
+- **JDK**: OpenJDK 17+ (`brew install openjdk`)
+- **Android SDK Tools**: `android-commandlinetools` (`platforms;android-34`, `build-tools;35.0.0`, `platform-tools`)
+- **Android Link Libraries (either source)**:
+  - Android NDK (`$ANDROID_NDK_HOME` or `$ANDROID_HOME/ndk/*`), **or**
+  - Any connected `arm64-v8a` Android device over `adb`
 
 ```bash
-# 1. Populate the arm64 Bionic link sysroot (once)
+# 1. Populate .android-sysroot/lib64 (libc/libm/libdl/liblog + unwind_stub.o)
 ./scripts/setup-sysroot.sh
 
-# 2. Verify Java, Android SDK build-tools, Rust .so, and ADB devices
+# 2. Build the full-feature Android runtime .so and host CLI (run from repo root)
+cargo build --release -p android-rt --target aarch64-linux-android
+cargo build --release -p electron2apk-cli
+
+# 3. Verify toolchain
 ./target/release/electron2apk doctor
 
-# 3. Run the Node.js vs Rust+Boa differential conformance suite
+# 4. Run Node.js vs Rust+Boa differential conformance suite
 ./target/release/electron2apk conformance
 
-# 4. Inspect an app with 4-metric compatibility analysis
+# 5. Inspect VoltPad & build a signed, 16 KiB-aligned APK
 ./target/release/electron2apk inspect examples/voltpad
+./target/release/electron2apk pack-asar examples/voltpad -o dist/voltpad.asar
+./target/release/electron2apk build dist/voltpad.asar -o dist/voltpad.apk \
+  --package dev.kirowin.voltpad --name "VoltPad"
 
-# 5. Build & deploy a feature-specialized, 16KB-aligned arm64-v8a APK
+# (Optional) Build an app with isolated compile-time feature specialization
 ./target/release/electron2apk build /tmp/MyApp.dmg -o dist/myapp.apk \
   --specialize --install --run
 ```
+
+> **Runtime Selection Rules:** `--runtime-so <path>` overrides `ELECTRON2APK_RT_SO`, which overrides managed runtime selection. `--specialize` compiles into isolated per-feature directories (`target/specialized/<features>`), while ordinary builds verify the default `.so` exposes all 4 default features and automatically rebuild it if the shared directory was previously contaminated.
 
 ---
 

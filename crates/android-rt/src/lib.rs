@@ -141,6 +141,7 @@ struct WorkerState {
     app_dir: PathBuf,
     user_data_dir: PathBuf,
     docs_dir: PathBuf,
+    extra_allowed_roots: Vec<PathBuf>,
     app_name: String,
     app_version: String,
     allowed_caps: HashSet<String>,
@@ -285,7 +286,12 @@ fn resolve_sandbox_path(state: &WorkerState, input: &str) -> Result<PathBuf, Str
         &state.user_data_dir,
         &state.docs_dir,
     ];
-    if allowed_roots.iter().any(|root| resolved.starts_with(root)) {
+    if allowed_roots.iter().any(|root| resolved.starts_with(root))
+        || state
+            .extra_allowed_roots
+            .iter()
+            .any(|root| resolved.starts_with(root))
+    {
         Ok(resolved)
     } else {
         Err(format!(
@@ -1244,12 +1250,22 @@ impl JsMainEngine for BoaMainEngine {
             error: None,
         };
 
+        let mut extra_allowed_roots = Vec::new();
+        for dir in [&files_dir, &cache_dir, &app_dir, &user_data_dir, &docs_dir] {
+            if let Ok(canon) = fs::canonicalize(dir) {
+                if canon != *dir && !extra_allowed_roots.contains(&canon) {
+                    extra_allowed_roots.push(canon);
+                }
+            }
+        }
+
         with_state(|s| {
             s.files_dir = files_dir.clone();
             s.cache_dir = cache_dir.clone();
             s.app_dir = app_dir.clone();
             s.user_data_dir = user_data_dir;
             s.docs_dir = docs_dir;
+            s.extra_allowed_roots = extra_allowed_roots;
             s.app_name = app_name;
             s.app_version = app_version;
             s.allowed_caps = allowed_caps;
@@ -1507,6 +1523,7 @@ fn run_worker_loop(
             app_dir: PathBuf::new(),
             user_data_dir: PathBuf::new(),
             docs_dir: PathBuf::new(),
+            extra_allowed_roots: Vec::new(),
             app_name: String::new(),
             app_version: String::new(),
             allowed_caps: HashSet::new(),
@@ -1625,6 +1642,7 @@ pub fn run_conformance_script(script_path: &Path, work_dir: &Path) -> Result<Str
                     app_dir: app_dir.clone(),
                     user_data_dir: files_dir.join("userData"),
                     docs_dir: files_dir.join("documents"),
+                    extra_allowed_roots: Vec::new(),
                     app_name: "e2a-conformance".into(),
                     app_version: "0.4.0".into(),
                     allowed_caps: HashSet::new(),
@@ -1921,6 +1939,35 @@ pub extern "system" fn Java_dev_electron2apk_runtime_RustBridge_nativeDrainRende
     let events = runtime_drain_renderer_events();
     let json = serde_json::to_string(&events).unwrap_or_else(|_| "[]".into());
     to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "C" fn __e2a_rt_marker_v1() -> u32 {
+    1
+}
+
+#[cfg(feature = "pty")]
+#[no_mangle]
+pub extern "C" fn __e2a_cap_pty() -> u32 {
+    1
+}
+
+#[cfg(feature = "sqlite")]
+#[no_mangle]
+pub extern "C" fn __e2a_cap_sqlite() -> u32 {
+    1
+}
+
+#[cfg(feature = "keytar")]
+#[no_mangle]
+pub extern "C" fn __e2a_cap_keytar() -> u32 {
+    1
+}
+
+#[cfg(feature = "zlib")]
+#[no_mangle]
+pub extern "C" fn __e2a_cap_zlib() -> u32 {
+    1
 }
 
 #[no_mangle]

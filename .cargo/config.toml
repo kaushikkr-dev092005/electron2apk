@@ -1,2 +1,2 @@
 [target.aarch64-linux-android]
-linker = "/Users/beingthepraveen/Dev/projects/kirowin/scripts/android-aarch64-linker.py"
+linker = "scripts/android-aarch64-linker.py"

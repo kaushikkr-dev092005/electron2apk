@@ -1,7 +1,10 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+pub const ALL_DEFAULT_FEATURES: &[&str] = &["keytar", "pty", "sqlite", "zlib"];
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -19,6 +22,53 @@ pub struct Toolchain {
     pub apksigner: PathBuf,
     pub adb: Option<PathBuf>,
     pub ndk_clang: Option<PathBuf>,
+}
+
+fn is_workspace_root(dir: &Path) -> bool {
+    dir.join("Cargo.toml").is_file() && dir.join("crates/android-rt/Cargo.toml").is_file()
+}
+
+pub fn find_workspace_root() -> Option<PathBuf> {
+    if let Ok(cwd) = env::current_dir() {
+        for anc in cwd.ancestors() {
+            if is_workspace_root(anc) {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        for anc in exe.ancestors() {
+            if is_workspace_root(anc) {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Inspects an `electron2apk_rt` shared library's dynamic symbol strings to identify which
+/// optional Cargo features were compiled in (`None` if unmarked/custom binary).
+pub fn inspect_runtime_so_features(so_path: &Path) -> Result<Option<BTreeSet<String>>, String> {
+    let bytes =
+        fs::read(so_path).map_err(|e| format!("Failed reading {}: {e}", so_path.display()))?;
+    if !contains_bytes(&bytes, b"__e2a_rt_marker_v1\0") {
+        return Ok(None);
+    }
+    let mut feats = BTreeSet::new();
+    for feat in ALL_DEFAULT_FEATURES {
+        let sym = format!("__e2a_cap_{feat}\0");
+        if contains_bytes(&bytes, sym.as_bytes()) {
+            feats.insert((*feat).to_string());
+        }
+    }
+    Ok(Some(feats))
 }
 
 fn valid_java_home(dir: &Path) -> bool {
@@ -53,7 +103,10 @@ pub fn resolve_java_home() -> Result<PathBuf, String> {
         }
     }
 
-    Err("Could not locate a valid JDK (javac/java). Install OpenJDK or set JAVA_HOME.".into())
+    Err(
+        "Could not locate a valid JDK (java/javac). Install OpenJDK (e.g. `brew install openjdk`) or set JAVA_HOME."
+            .into(),
+    )
 }
 
 fn find_sdk_root() -> Result<PathBuf, String> {
@@ -73,7 +126,10 @@ fn find_sdk_root() -> Result<PathBuf, String> {
             return Ok(c);
         }
     }
-    Err("Could not locate Android SDK root (with platforms/ and build-tools/).".into())
+    Err(
+        "Could not locate Android SDK root with platforms/ and build-tools/. Install `android-commandlinetools` (`sdkmanager \"platforms;android-34\" \"build-tools;35.0.0\" \"platform-tools\"`) or set ANDROID_HOME."
+            .into(),
+    )
 }
 
 fn pick_highest_subdir(parent: &Path) -> Option<PathBuf> {
@@ -90,6 +146,14 @@ fn pick_highest_subdir(parent: &Path) -> Option<PathBuf> {
 fn find_ndk_clang(sdk_root: &Path) -> Option<PathBuf> {
     let ndk_root = sdk_root.join("ndk");
     let mut search_roots = Vec::new();
+    for var in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"] {
+        if let Ok(v) = env::var(var) {
+            let p = PathBuf::from(v);
+            if p.is_dir() {
+                search_roots.push(p);
+            }
+        }
+    }
     if ndk_root.is_dir() {
         search_roots.push(ndk_root);
     }
@@ -101,7 +165,13 @@ fn find_ndk_clang(sdk_root: &Path) -> Option<PathBuf> {
     }
 
     for root in search_roots {
-        if let Some(ver_dir) = pick_highest_subdir(&root) {
+        let prebuilt_direct = root.join("toolchains/llvm/prebuilt");
+        let check_dir = if prebuilt_direct.is_dir() {
+            Some(root)
+        } else {
+            pick_highest_subdir(&root)
+        };
+        if let Some(ver_dir) = check_dir {
             let prebuilt = ver_dir.join("toolchains/llvm/prebuilt");
             if let Ok(entries) = fs::read_dir(&prebuilt) {
                 for e in entries.filter_map(Result::ok) {
@@ -135,11 +205,20 @@ impl Toolchain {
             pick_highest_subdir(&sdk_root.join("platforms"))
                 .map(|p| p.join("android.jar"))
                 .filter(|p| p.is_file())
-                .ok_or_else(|| "No android.jar found in Android SDK platforms/".to_string())?
+                .ok_or_else(|| {
+                    format!(
+                        "No android.jar found under {}. Run: sdkmanager \"platforms;android-34\"",
+                        sdk_root.join("platforms").display()
+                    )
+                })?
         };
 
-        let build_tools_dir = pick_highest_subdir(&sdk_root.join("build-tools"))
-            .ok_or_else(|| "No Android build-tools found".to_string())?;
+        let build_tools_dir = pick_highest_subdir(&sdk_root.join("build-tools")).ok_or_else(|| {
+            format!(
+                "No Android build-tools found under {}. Run: sdkmanager \"build-tools;35.0.0\"",
+                sdk_root.join("build-tools").display()
+            )
+        })?;
 
         let aapt2 = build_tools_dir.join("aapt2");
         let d8 = build_tools_dir.join("d8");
@@ -153,7 +232,10 @@ impl Toolchain {
             ("apksigner", &apksigner),
         ] {
             if !path.is_file() {
-                return Err(format!("Missing {name} at {}", path.display()));
+                return Err(format!(
+                    "Missing Android build tool {name} at {}. Reinstall build-tools via sdkmanager.",
+                    path.display()
+                ));
             }
         }
 
@@ -165,12 +247,11 @@ impl Toolchain {
         };
 
         let ndk_clang = find_ndk_clang(&sdk_root).or_else(|| {
-            let micro = PathBuf::from(".android-sysroot/lib64/libc.so");
-            if micro.is_file() {
-                Some(micro)
-            } else {
-                None
+            let mut micro_candidates = vec![PathBuf::from(".android-sysroot/lib64/libc.so")];
+            if let Some(ws) = find_workspace_root() {
+                micro_candidates.push(ws.join(".android-sysroot/lib64/libc.so"));
             }
+            micro_candidates.into_iter().find(|p| p.is_file())
         });
 
         Ok(Self {
@@ -197,25 +278,49 @@ impl Toolchain {
     }
 }
 
-pub fn find_runtime_so(explicit: Option<&Path>) -> Result<PathBuf, String> {
+pub fn select_explicit_runtime_so(
+    explicit: Option<&Path>,
+    env_override: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
     if let Some(p) = explicit {
         if p.is_file() {
-            return Ok(p.to_path_buf());
+            return Ok(Some(p.to_path_buf()));
         }
-        return Err(format!("Specified runtime .so not found: {}", p.display()));
+        return Err(format!("Specified --runtime-so not found: {}", p.display()));
     }
 
-    if let Ok(env_p) = env::var("ELECTRON2APK_RT_SO") {
-        let p = PathBuf::from(env_p);
-        if p.is_file() {
-            return Ok(p);
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Ok(Some(p));
+            }
+            return Err(format!(
+                "ELECTRON2APK_RT_SO points to missing file: {}",
+                p.display()
+            ));
         }
+    }
+
+    Ok(None)
+}
+
+pub fn find_runtime_so(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    let env_val = env::var("ELECTRON2APK_RT_SO").ok();
+    if let Some(p) = select_explicit_runtime_so(explicit, env_val.as_deref())? {
+        return Ok(p);
     }
 
     let mut candidates = vec![
         PathBuf::from("target/aarch64-linux-android/release/libelectron2apk_rt.so"),
         PathBuf::from("target/aarch64-linux-android/debug/libelectron2apk_rt.so"),
     ];
+
+    if let Some(ws) = find_workspace_root() {
+        candidates.push(ws.join("target/aarch64-linux-android/release/libelectron2apk_rt.so"));
+        candidates.push(ws.join("target/aarch64-linux-android/debug/libelectron2apk_rt.so"));
+    }
 
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -235,7 +340,199 @@ pub fn find_runtime_so(explicit: Option<&Path>) -> Result<PathBuf, String> {
         }
     }
 
-    Err("Could not locate libelectron2apk_rt.so. Build it with:\n  cargo build --release -p android-rt --target aarch64-linux-android".into())
+    Err(
+        "Could not locate libelectron2apk_rt.so. Prepare the sysroot with `./scripts/setup-sysroot.sh` and build with:\n  cargo build --release -p android-rt --target aarch64-linux-android"
+            .into(),
+    )
+}
+
+fn default_feature_set() -> BTreeSet<String> {
+    ALL_DEFAULT_FEATURES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn run_cargo_android_build(
+    ws_root: &Path,
+    extra_args: &[&str],
+    label: &str,
+) -> Result<String, String> {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(ws_root).args([
+        "build",
+        "--release",
+        "-p",
+        "android-rt",
+        "--target",
+        "aarch64-linux-android",
+    ]);
+    cmd.args(extra_args);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed launching {label}: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Err(format!("{label} failed:\n{stdout}\n{stderr}"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn extract_cdylib_from_cargo_json(stdout: &str) -> Option<PathBuf> {
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("reason").and_then(|r| r.as_str()) != Some("compiler-artifact") {
+            continue;
+        }
+        let target_name = v
+            .get("target")
+            .and_then(|t| t.get("name"))
+            .and_then(|n| n.as_str());
+        if target_name != Some("electron2apk_rt") {
+            continue;
+        }
+        if let Some(files) = v.get("filenames").and_then(|f| f.as_array()) {
+            for f in files {
+                if let Some(s) = f.as_str() {
+                    if s.ends_with(".so") {
+                        return Some(PathBuf::from(s));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn ensure_default_runtime_so(ws_root: &Path) -> Result<PathBuf, String> {
+    let expected = default_feature_set();
+    let so_path = ws_root.join("target/aarch64-linux-android/release/libelectron2apk_rt.so");
+
+    let needs_rebuild = if so_path.is_file() {
+        match inspect_runtime_so_features(&so_path)? {
+            Some(found) => found != expected,
+            None => true,
+        }
+    } else {
+        true
+    };
+
+    if needs_rebuild {
+        run_cargo_android_build(ws_root, &[], "cargo build (default android-rt)")?;
+    }
+
+    if !so_path.is_file() {
+        return Err(format!(
+            "Default runtime .so missing after build at {}",
+            so_path.display()
+        ));
+    }
+    let verified = inspect_runtime_so_features(&so_path)?;
+    if verified.as_ref() != Some(&expected) {
+        return Err(format!(
+            "Default runtime .so at {} has unexpected feature set {:?} (expected {:?})",
+            so_path.display(),
+            verified,
+            expected
+        ));
+    }
+    Ok(so_path)
+}
+
+pub fn compile_specialized_runtime_so(
+    ws_root: &Path,
+    active_caps: &[String],
+    work_dir: &Path,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let mut feats = Vec::new();
+    for feat in ALL_DEFAULT_FEATURES {
+        if active_caps.iter().any(|c| c == feat) {
+            feats.push((*feat).to_string());
+        }
+    }
+    let slug = if feats.is_empty() {
+        "none".to_string()
+    } else {
+        feats.join("-")
+    };
+    let target_dir = ws_root.join("target/specialized").join(&slug);
+    let target_dir_str = target_dir.to_string_lossy().into_owned();
+    let feat_csv = feats.join(",");
+
+    let mut args = vec![
+        "--target-dir",
+        target_dir_str.as_str(),
+        "--no-default-features",
+        "--message-format=json-render-diagnostics",
+    ];
+    if !feats.is_empty() {
+        args.push("--features");
+        args.push(feat_csv.as_str());
+    }
+
+    let stdout = run_cargo_android_build(ws_root, &args, "cargo build --specialize")?;
+    let built = extract_cdylib_from_cargo_json(&stdout)
+        .unwrap_or_else(|| target_dir.join("aarch64-linux-android/release/libelectron2apk_rt.so"));
+
+    if !built.is_file() {
+        return Err(format!("Specialized .so missing at {}", built.display()));
+    }
+
+    let expected_set: BTreeSet<String> = feats.iter().cloned().collect();
+    let verified = inspect_runtime_so_features(&built)?;
+    if verified.as_ref() != Some(&expected_set) {
+        return Err(format!(
+            "Specialized .so at {} has feature set {:?} instead of expected {:?}",
+            built.display(),
+            verified,
+            expected_set
+        ));
+    }
+
+    let copied = work_dir.join("libelectron2apk_rt.so");
+    fs::copy(&built, &copied).map_err(|e| e.to_string())?;
+    Ok((copied, feats))
+}
+
+/// Resolve the `libelectron2apk_rt.so` for a build with strict precedence:
+/// `--runtime-so` > `ELECTRON2APK_RT_SO` > isolated `--specialize` target-dir > verified full-feature default.
+pub fn resolve_runtime_for_build(
+    explicit: Option<&Path>,
+    specialize: bool,
+    active_caps: &[String],
+    work_dir: &Path,
+) -> Result<(PathBuf, Option<Vec<String>>), String> {
+    let env_val = env::var("ELECTRON2APK_RT_SO").ok();
+    if let Some(p) = select_explicit_runtime_so(explicit, env_val.as_deref())? {
+        return Ok((p, None));
+    }
+
+    if let Some(ws) = find_workspace_root() {
+        if specialize {
+            let (so, feats) = compile_specialized_runtime_so(&ws, active_caps, work_dir)?;
+            return Ok((so, Some(feats)));
+        }
+        let default_so = ensure_default_runtime_so(&ws)?;
+        let copied = work_dir.join("libelectron2apk_rt.so");
+        fs::copy(&default_so, &copied).map_err(|e| e.to_string())?;
+        return Ok((copied, None));
+    }
+
+    if specialize {
+        return Err(
+            "--specialize requires running inside an electron2apk source workspace with crates/android-rt."
+                .into(),
+        );
+    }
+
+    let so = find_runtime_so(None)?;
+    let copied = work_dir.join("libelectron2apk_rt.so");
+    fs::copy(&so, &copied).map_err(|e| e.to_string())?;
+    Ok((copied, None))
 }
 
 pub fn ensure_debug_keystore(tc: &Toolchain) -> Result<PathBuf, String> {
@@ -279,4 +576,68 @@ pub fn ensure_debug_keystore(tc: &Toolchain) -> Result<PathBuf, String> {
         ));
     }
     Ok(ks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_selection_precedence_and_elf_feature_detection() {
+        let dir = std::env::temp_dir().join(format!(
+            "e2a-tc-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let explicit_so = dir.join("explicit.so");
+        let env_so = dir.join("env.so");
+        let full_so = dir.join("full.so");
+        let spec_so = dir.join("zlib_only.so");
+        let legacy_so = dir.join("legacy.so");
+
+        fs::write(
+            &explicit_so,
+            b"\x7fELF__e2a_rt_marker_v1\0__e2a_cap_keytar\0",
+        )
+        .unwrap();
+        fs::write(&env_so, b"\x7fELF__e2a_rt_marker_v1\0__e2a_cap_sqlite\0").unwrap();
+        fs::write(
+            &full_so,
+            b"\x7fELF__e2a_rt_marker_v1\0__e2a_cap_keytar\0__e2a_cap_pty\0__e2a_cap_sqlite\0__e2a_cap_zlib\0",
+        )
+        .unwrap();
+        fs::write(&spec_so, b"\x7fELF__e2a_rt_marker_v1\0__e2a_cap_zlib\0").unwrap();
+        fs::write(&legacy_so, b"\x7fELF_no_marker").unwrap();
+
+        // Explicit --runtime-so overrides ELECTRON2APK_RT_SO
+        let chosen = select_explicit_runtime_so(
+            Some(&explicit_so),
+            Some(env_so.to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(chosen.as_deref(), Some(explicit_so.as_path()));
+
+        // ELECTRON2APK_RT_SO applies when --runtime-so is omitted
+        let chosen_env =
+            select_explicit_runtime_so(None, Some(env_so.to_str().unwrap())).unwrap();
+        assert_eq!(chosen_env.as_deref(), Some(env_so.as_path()));
+
+        // Empty env var falls through to managed resolution
+        assert_eq!(select_explicit_runtime_so(None, Some("   ")).unwrap(), None);
+
+        // ELF feature marker inspection distinguishes full, specialized, and legacy .so binaries
+        assert_eq!(
+            inspect_runtime_so_features(&full_so).unwrap(),
+            Some(default_feature_set())
+        );
+        let mut just_zlib = BTreeSet::new();
+        just_zlib.insert("zlib".to_string());
+        assert_eq!(inspect_runtime_so_features(&spec_so).unwrap(), Some(just_zlib));
+        assert_eq!(inspect_runtime_so_features(&legacy_so).unwrap(), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

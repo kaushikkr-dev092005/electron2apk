@@ -4,12 +4,12 @@ This guide reproduces the `electron2apk v0.4.0` **Draw.io Desktop** build from t
 
 > **Benchmark Note:** The uncompressed macOS `.app` directory (`378.59 MB`) and compressed Android `.apk` archive (`32.79 MB`) use different packaging formats. Inside the bundle, the application's extracted payload is **`65.41 MB`** (`4,068` files) — `electron2apk` omits Chromium and desktop Electron frameworks completely and uses `--specialize` to compile only the `zlib` native adapter (`4.10 MB` `libelectron2apk_rt.so`).
 
-## Prerequisites
+## Prerequisites (Apple Silicon macOS → Android `arm64-v8a`)
 
-- macOS (for `hdiutil` `.dmg` mounting; Linux/Windows users can pass `app.asar` directly)
-- Rust `1.80+` with `aarch64-linux-android` target installed (`rustup target add aarch64-linux-android`)
-- JDK (`javac`, `keytool`) and Android SDK `build-tools` + `platforms/android-34/android.jar` + `adb`
-- Bionic micro-sysroot populated via [setup-sysroot.sh](file:///Users/beingthepraveen/Dev/projects/kirowin/scripts/setup-sysroot.sh)
+- macOS with Apple Xcode Command Line Tools (`clang`) — `hdiutil` is used for `.dmg` mounting
+- Rust toolchain with `aarch64-linux-android` target (`rustup target add aarch64-linux-android`)
+- OpenJDK (`brew install openjdk`) and Android SDK (`platforms;android-34`, `build-tools;35.0.0`, `platform-tools`)
+- Bionic micro-sysroot populated from NDK or a connected `arm64-v8a` ADB device via [setup-sysroot.sh](file:///Users/beingthepraveen/Dev/projects/kirowin/scripts/setup-sysroot.sh)
 
 ## Steps
 

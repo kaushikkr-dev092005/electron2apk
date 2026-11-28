@@ -108,6 +108,7 @@ import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.net.Uri;
 import android.os.Build;
+import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyInfo;
@@ -460,7 +461,7 @@ public final class NativeAdapters {
             }
 
             rememberSafMapping(dest, picked);
-            String finalPath = dest.getCanonicalPath();
+            String finalPath = dest.getAbsolutePath();
             JSONObject ok = new JSONObject();
             ok.put("canceled", false);
             JSONArray paths = new JSONArray();
@@ -524,7 +525,7 @@ public final class NativeAdapters {
                 new FileOutputStream(dest).close();
             }
             rememberSafMapping(dest, picked);
-            String finalPath = dest.getCanonicalPath();
+            String finalPath = dest.getAbsolutePath();
             JSONObject ok = new JSONObject();
             ok.put("canceled", false);
             ok.put("filePath", finalPath);
@@ -550,15 +551,37 @@ public final class NativeAdapters {
 
         try {
             ContentResolver cr = appContext.getContentResolver();
+            byte[] buf = new byte[16384];
+            try (ParcelFileDescriptor pfd = cr.openFileDescriptor(target, "rw")) {
+                if (pfd != null) {
+                    try (FileInputStream in = new FileInputStream(f);
+                         FileOutputStream fos = new FileOutputStream(pfd.getFileDescriptor())) {
+                        try {
+                            fos.getChannel().truncate(0);
+                        } catch (Exception ignored) {}
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            fos.write(buf, 0, n);
+                        }
+                        fos.flush();
+                        try {
+                            fos.getFD().sync();
+                        } catch (Exception ignored) {}
+                    }
+                    Log.i(TAG, "SAF synced (pfd+truncate+fsync) " + f.getName() + " (" + f.length() + " B) -> " + target);
+                    return;
+                }
+            } catch (Exception ignored) {}
+
             OutputStream out = null;
-            try {
-                out = cr.openOutputStream(target, "wt");
-            } catch (Exception ignored) {
-                out = cr.openOutputStream(target, "w");
+            for (String mode : new String[]{"rwt", "wt", "w"}) {
+                try {
+                    out = cr.openOutputStream(target, mode);
+                    if (out != null) break;
+                } catch (Exception ignored) {}
             }
             if (out == null) return;
             try (FileInputStream in = new FileInputStream(f); OutputStream closeOut = out) {
-                byte[] buf = new byte[16384];
                 int n;
                 while ((n = in.read(buf)) > 0) {
                     closeOut.write(buf, 0, n);
@@ -1005,6 +1028,9 @@ public final class MainActivity extends Activity {{
         super.onResume();
         NativeAdapters.setActivity(this);
         isResumed = true;
+        if (activeJsPort != null && RustBridge.nativeHasRendererEvents()) {{
+            ipcExecutor.execute(this::drainRendererEventsToWebView);
+        }}
         mainHandler.postDelayed(eventPump, 50);
     }}
 

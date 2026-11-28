@@ -229,7 +229,7 @@ fn stage_dmg(dmg_path: &Path, stage_dir: &Path) -> Result<(usize, u64, Option<u6
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(1);
-    let mount_point = std::env::temp_dir().join(format!("e2a-dmg-{stamp}"));
+    let mount_point = std::env::temp_dir().join(format!("e2a-dmg-{}-{stamp}", std::process::id()));
     fs::create_dir_all(&mount_point)?;
 
     let out = Command::new("hdiutil")
@@ -334,7 +334,7 @@ fn stage_zip(zip_path: &Path, stage_dir: &Path) -> Result<(usize, u64, Option<u6
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(1);
-        let tmp_asar_dir = std::env::temp_dir().join(format!("e2a-zip-{stamp}"));
+        let tmp_asar_dir = std::env::temp_dir().join(format!("e2a-zip-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&tmp_asar_dir)?;
         let tmp_asar = tmp_asar_dir.join("app.asar");
         {
