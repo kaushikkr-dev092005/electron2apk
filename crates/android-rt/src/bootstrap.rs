@@ -11,14 +11,11 @@ pub const JS_BOOTSTRAP: &str = r#"
   };
 
   function wrapHostError(err) {
-    if (err instanceof Error) {
-      if (!err.code && err.message && err.message.startsWith('ENOENT')) {
-        err.code = 'ENOENT';
-      }
-      return err;
+    const e = err instanceof Error ? err : new Error(String(err));
+    if (!e.code && e.message) {
+      const m = /^(ENOENT|EIO|EACCES|EPERM|EEXIST)\b/.exec(e.message);
+      if (m) e.code = m[1];
     }
-    const e = new Error(String(err));
-    if (e.message.startsWith('ENOENT')) e.code = 'ENOENT';
     return e;
   }
 

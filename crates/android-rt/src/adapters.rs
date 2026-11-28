@@ -379,15 +379,54 @@ pub fn dialog_save(options_json: &str) -> Result<String, String> {
     Ok(r#"{"canceled":true,"filePath":""}"#.to_string())
 }
 
-pub fn sync_saf_path(local_path: &str) {
-    let _ = with_jni(|env, cls| {
-        let jp = env.new_string(local_path).map_err(|e| e.to_string())?;
-        let _ = env.call_static_method(
-            cls,
-            "syncPathToSafIfMapped",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&jp)],
-        );
-        Ok(())
-    });
+#[cfg(test)]
+static TEST_SAF_SYNC_ERR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+#[cfg(test)]
+pub fn set_test_saf_sync_error(err: Option<String>) {
+    let m = TEST_SAF_SYNC_ERR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = m.lock() {
+        *guard = err;
+    }
+}
+
+pub fn sync_saf_path(local_path: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(m) = TEST_SAF_SYNC_ERR.get() {
+        if let Ok(guard) = m.lock() {
+            if let Some(ref err) = *guard {
+                return Err(err.clone());
+            }
+        }
+    }
+
+    if let Some(res) = with_jni(|env, cls| {
+        let jp = env
+            .new_string(local_path)
+            .map_err(|e| format!("EIO: SAF JNI new_string error: {e}"))?;
+        let out = env
+            .call_static_method(
+                cls,
+                "syncPathToSafIfMapped",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&jp)],
+            )
+            .map_err(|e| {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_describe();
+                    let _ = env.exception_clear();
+                }
+                format!("EIO: NativeAdapters.syncPathToSafIfMapped JNI error: {e}")
+            })?;
+        let err_msg = take_jstring(env, out)
+            .map_err(|e| format!("EIO: NativeAdapters.syncPathToSafIfMapped return error: {e}"))?;
+        if err_msg.is_empty() {
+            Ok(())
+        } else {
+            Err(err_msg)
+        }
+    }) {
+        return res;
+    }
+    Ok(())
 }

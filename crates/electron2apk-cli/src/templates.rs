@@ -122,8 +122,10 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.Map;
@@ -537,61 +539,112 @@ public final class NativeAdapters {
         }
     }
 
-    public static void syncPathToSafIfMapped(String localPath) {
-        if (appContext == null || localPath == null || localPath.isEmpty()) return;
+    public static String syncPathToSafIfMapped(String localPath) {
+        if (localPath == null || localPath.isEmpty()) return "";
         File f = new File(localPath);
-        if (!f.isFile()) return;
         Uri target = SAF_URI_MAP.get(localPath);
         if (target == null) {
             try {
                 target = SAF_URI_MAP.get(f.getCanonicalPath());
             } catch (Exception ignored) {}
         }
-        if (target == null) return;
-
-        try {
-            ContentResolver cr = appContext.getContentResolver();
-            byte[] buf = new byte[16384];
-            try (ParcelFileDescriptor pfd = cr.openFileDescriptor(target, "rw")) {
-                if (pfd != null) {
-                    try (FileInputStream in = new FileInputStream(f);
-                         FileOutputStream fos = new FileOutputStream(pfd.getFileDescriptor())) {
-                        try {
-                            fos.getChannel().truncate(0);
-                        } catch (Exception ignored) {}
-                        int n;
-                        while ((n = in.read(buf)) > 0) {
-                            fos.write(buf, 0, n);
-                        }
-                        fos.flush();
-                        try {
-                            fos.getFD().sync();
-                        } catch (Exception ignored) {}
-                    }
-                    Log.i(TAG, "SAF synced (pfd+truncate+fsync) " + f.getName() + " (" + f.length() + " B) -> " + target);
-                    return;
-                }
-            } catch (Exception ignored) {}
-
-            OutputStream out = null;
-            for (String mode : new String[]{"rwt", "wt", "w"}) {
-                try {
-                    out = cr.openOutputStream(target, mode);
-                    if (out != null) break;
-                } catch (Exception ignored) {}
-            }
-            if (out == null) return;
-            try (FileInputStream in = new FileInputStream(f); OutputStream closeOut = out) {
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    closeOut.write(buf, 0, n);
-                }
-                closeOut.flush();
-            }
-            Log.i(TAG, "SAF synced " + f.getName() + " (" + f.length() + " B) -> " + target);
-        } catch (Throwable t) {
-            Log.w(TAG, "SAF sync failed for " + localPath, t);
+        if (target == null) return "";
+        if (appContext == null) {
+            return "EIO: SAF sync failed for " + localPath + ": Android appContext unavailable";
         }
+        if (!f.isFile()) {
+            return "ENOENT: SAF sync source file missing: " + localPath;
+        }
+
+        long expectedLen = f.length();
+        ContentResolver cr = appContext.getContentResolver();
+        byte[] buf = new byte[16384];
+        Throwable preWriteErr = null;
+        boolean startedWrite = false;
+
+        ParcelFileDescriptor pfd = null;
+        for (String pfdMode : new String[]{"rwt", "rw"}) {
+            try {
+                pfd = cr.openFileDescriptor(target, pfdMode);
+                if (pfd != null) break;
+            } catch (Throwable t) {
+                preWriteErr = t;
+            }
+        }
+
+        if (pfd != null) {
+            try (ParcelFileDescriptor closePfd = pfd) {
+                try (FileInputStream in = new FileInputStream(f);
+                     FileOutputStream fos = new FileOutputStream(closePfd.getFileDescriptor())) {
+                    FileChannel ch = fos.getChannel();
+                    ch.truncate(0);
+                    ch.position(0);
+                    startedWrite = true;
+
+                    long written = 0;
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        fos.write(buf, 0, n);
+                        written += n;
+                    }
+                    if (written != expectedLen) {
+                        throw new IOException("short SAF write: wrote " + written + " of " + expectedLen + " bytes");
+                    }
+                    ch.truncate(expectedLen);
+                    fos.flush();
+                    fos.getFD().sync();
+                }
+                if (closePfd.canDetectErrors()) {
+                    closePfd.checkError();
+                }
+                Log.i(TAG, "SAF synced (pfd+truncate+fsync) " + f.getName() + " (" + expectedLen + " B) -> " + target);
+                return "";
+            } catch (Throwable t) {
+                if (startedWrite) {
+                    Log.e(TAG, "SAF sync failed after truncation/write for " + localPath, t);
+                    return "EIO: SAF sync failed for " + localPath + ": " + t;
+                }
+                preWriteErr = t;
+            }
+        }
+
+        OutputStream out = null;
+        String usedStreamMode = null;
+        for (String mode : new String[]{"rwt", "wt"}) {
+            try {
+                out = cr.openOutputStream(target, mode);
+                if (out != null) {
+                    usedStreamMode = mode;
+                    break;
+                }
+            } catch (Throwable t) {
+                preWriteErr = t;
+            }
+        }
+        if (out == null) {
+            String reason = preWriteErr != null ? String.valueOf(preWriteErr) : "provider refused truncating stream (rwt/wt)";
+            Log.e(TAG, "SAF sync failed opening truncating stream for " + localPath + ": " + reason);
+            return "EIO: SAF sync failed for " + localPath + ": " + reason;
+        }
+
+        try (FileInputStream in = new FileInputStream(f); OutputStream closeOut = out) {
+            long written = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                closeOut.write(buf, 0, n);
+                written += n;
+            }
+            if (written != expectedLen) {
+                throw new IOException("short SAF stream write: wrote " + written + " of " + expectedLen + " bytes");
+            }
+            closeOut.flush();
+        } catch (Throwable t) {
+            Log.e(TAG, "SAF truncating stream sync failed for " + localPath, t);
+            return "EIO: SAF sync failed for " + localPath + ": " + t;
+        }
+
+        Log.i(TAG, "SAF synced (" + usedStreamMode + ") " + f.getName() + " (" + expectedLen + " B) -> " + target);
+        return "";
     }
 }
 "#
@@ -1537,7 +1590,10 @@ mod tests {
         assert!(adapters.contains("getSecurityLevel"));
         assert!(adapters.contains("showOpenDialog"));
         assert!(adapters.contains("showSaveDialog"));
-        assert!(adapters.contains("syncPathToSafIfMapped"));
+        assert!(adapters.contains("public static String syncPathToSafIfMapped(String localPath)"));
+        assert!(!adapters.contains("public static void syncPathToSafIfMapped"));
+        assert!(!adapters.contains("\"rwt\", \"wt\", \"w\""));
+        assert!(adapters.contains("new String[]{\"rwt\", \"wt\"}"));
     }
 }
 

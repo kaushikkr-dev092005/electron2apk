@@ -306,21 +306,51 @@ pub fn select_explicit_runtime_so(
     Ok(None)
 }
 
+pub fn cargo_target_directory(ws_root: &Path) -> PathBuf {
+    if let Ok(out) = Command::new("cargo")
+        .current_dir(ws_root)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+    {
+        if out.status.success() {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if let Some(dir) = v.get("target_directory").and_then(|d| d.as_str()) {
+                    if !dir.trim().is_empty() {
+                        return PathBuf::from(dir);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(raw) = env::var_os("CARGO_TARGET_DIR") {
+        let p = PathBuf::from(raw);
+        if !p.as_os_str().is_empty() {
+            return if p.is_absolute() { p } else { ws_root.join(p) };
+        }
+    }
+    ws_root.join("target")
+}
+
 pub fn find_runtime_so(explicit: Option<&Path>) -> Result<PathBuf, String> {
     let env_val = env::var("ELECTRON2APK_RT_SO").ok();
     if let Some(p) = select_explicit_runtime_so(explicit, env_val.as_deref())? {
         return Ok(p);
     }
 
-    let mut candidates = vec![
-        PathBuf::from("target/aarch64-linux-android/release/libelectron2apk_rt.so"),
-        PathBuf::from("target/aarch64-linux-android/debug/libelectron2apk_rt.so"),
-    ];
-
+    let mut candidates = Vec::new();
     if let Some(ws) = find_workspace_root() {
+        let cfg_target = cargo_target_directory(&ws);
+        candidates.push(cfg_target.join("aarch64-linux-android/release/libelectron2apk_rt.so"));
+        candidates.push(cfg_target.join("aarch64-linux-android/debug/libelectron2apk_rt.so"));
         candidates.push(ws.join("target/aarch64-linux-android/release/libelectron2apk_rt.so"));
         candidates.push(ws.join("target/aarch64-linux-android/debug/libelectron2apk_rt.so"));
     }
+    candidates.push(PathBuf::from(
+        "target/aarch64-linux-android/release/libelectron2apk_rt.so",
+    ));
+    candidates.push(PathBuf::from(
+        "target/aarch64-linux-android/debug/libelectron2apk_rt.so",
+    ));
 
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -410,19 +440,30 @@ fn extract_cdylib_from_cargo_json(stdout: &str) -> Option<PathBuf> {
 
 pub fn ensure_default_runtime_so(ws_root: &Path) -> Result<PathBuf, String> {
     let expected = default_feature_set();
-    let so_path = ws_root.join("target/aarch64-linux-android/release/libelectron2apk_rt.so");
+    let args = ["--message-format=json-render-diagnostics"];
+    let stdout = run_cargo_android_build(ws_root, &args, "cargo build (default android-rt)")?;
+    let mut so_path = extract_cdylib_from_cargo_json(&stdout).ok_or_else(|| {
+        "Cargo did not report a cdylib .so artifact path for electron2apk_rt".to_string()
+    })?;
 
-    let needs_rebuild = if so_path.is_file() {
-        match inspect_runtime_so_features(&so_path)? {
-            Some(found) => found != expected,
-            None => true,
-        }
-    } else {
-        true
-    };
+    if !so_path.is_file() {
+        return Err(format!(
+            "Default runtime .so missing at Cargo-reported path {}",
+            so_path.display()
+        ));
+    }
 
-    if needs_rebuild {
-        run_cargo_android_build(ws_root, &[], "cargo build (default android-rt)")?;
+    let verified = inspect_runtime_so_features(&so_path)?;
+    if verified.as_ref() != Some(&expected) {
+        // An external tool/copy may have overwritten the output .so while Cargo's dep fingerprint
+        // still matched; remove it and force Cargo to relink from its configured target directory.
+        let _ = fs::remove_file(&so_path);
+        let relink_stdout =
+            run_cargo_android_build(ws_root, &args, "cargo build (relink default android-rt)")?;
+        so_path = extract_cdylib_from_cargo_json(&relink_stdout).ok_or_else(|| {
+            "Cargo did not report a cdylib .so artifact path after relinking electron2apk_rt"
+                .to_string()
+        })?;
     }
 
     if !so_path.is_file() {
@@ -459,7 +500,9 @@ pub fn compile_specialized_runtime_so(
     } else {
         feats.join("-")
     };
-    let target_dir = ws_root.join("target/specialized").join(&slug);
+    let target_dir = cargo_target_directory(ws_root)
+        .join("specialized")
+        .join(&slug);
     let target_dir_str = target_dir.to_string_lossy().into_owned();
     let feat_csv = feats.join(",");
 
@@ -475,8 +518,10 @@ pub fn compile_specialized_runtime_so(
     }
 
     let stdout = run_cargo_android_build(ws_root, &args, "cargo build --specialize")?;
-    let built = extract_cdylib_from_cargo_json(&stdout)
-        .unwrap_or_else(|| target_dir.join("aarch64-linux-android/release/libelectron2apk_rt.so"));
+    let built = extract_cdylib_from_cargo_json(&stdout).ok_or_else(|| {
+        "Cargo did not report a specialized cdylib .so artifact path for electron2apk_rt"
+            .to_string()
+    })?;
 
     if !built.is_file() {
         return Err(format!("Specialized .so missing at {}", built.display()));
@@ -637,6 +682,18 @@ mod tests {
         just_zlib.insert("zlib".to_string());
         assert_eq!(inspect_runtime_so_features(&spec_so).unwrap(), Some(just_zlib));
         assert_eq!(inspect_runtime_so_features(&legacy_so).unwrap(), None);
+
+        let cargo_json = concat!(
+            r#"{"reason":"compiler-artifact","target":{"name":"other"},"filenames":["/tmp/x/libother.rlib"]}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","target":{"name":"electron2apk_rt"},"filenames":["/tmp/custom target/aarch64-linux-android/release/libelectron2apk_rt.d","/tmp/custom target/aarch64-linux-android/release/libelectron2apk_rt.so"]}"#
+        );
+        assert_eq!(
+            extract_cdylib_from_cargo_json(cargo_json),
+            Some(PathBuf::from(
+                "/tmp/custom target/aarch64-linux-android/release/libelectron2apk_rt.so"
+            ))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -347,7 +347,7 @@ fn host_write_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
         fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
     }
     fs::write(&path, content.as_bytes()).map_err(|e| js_err(e.to_string()))?;
-    adapters::sync_saf_path(&path.to_string_lossy());
+    adapters::sync_saf_path(&path.to_string_lossy()).map_err(js_err)?;
     Ok(JsValue::from(true))
 }
 
@@ -362,7 +362,7 @@ fn host_write_file_b64(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
         fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
     }
     fs::write(&path, &bytes).map_err(|e| js_err(e.to_string()))?;
-    adapters::sync_saf_path(&path.to_string_lossy());
+    adapters::sync_saf_path(&path.to_string_lossy()).map_err(js_err)?;
     Ok(JsValue::from(true))
 }
 
@@ -380,7 +380,7 @@ fn host_append_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
         .map_err(|e| js_err(e.to_string()))?;
     f.write_all(content.as_bytes())
         .map_err(|e| js_err(e.to_string()))?;
-    adapters::sync_saf_path(&path.to_string_lossy());
+    adapters::sync_saf_path(&path.to_string_lossy()).map_err(js_err)?;
     Ok(JsValue::from(true))
 }
 
@@ -404,7 +404,7 @@ fn host_rename(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
     }
     fs::rename(&src, &dst).map_err(|e| js_err(e.to_string()))?;
-    adapters::sync_saf_path(&dst.to_string_lossy());
+    adapters::sync_saf_path(&dst.to_string_lossy()).map_err(js_err)?;
     Ok(JsValue::from(true))
 }
 
@@ -422,7 +422,7 @@ fn host_copy_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
         fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
     }
     fs::copy(&src, &dst).map_err(|e| js_err(e.to_string()))?;
-    adapters::sync_saf_path(&dst.to_string_lossy());
+    adapters::sync_saf_path(&dst.to_string_lossy()).map_err(js_err)?;
     Ok(JsValue::from(true))
 }
 
@@ -2089,6 +2089,28 @@ mod tests {
                 gapsJson: fs.existsSync(gapsPath) ? fs.readFileSync(gapsPath, 'utf8') : '',
               };
             });
+
+            ipcMain.handle('saf_error_propagation', async () => {
+              const target = path.join(app.getPath('userData'), 'saf_err.txt');
+              const capture = async (fn) => {
+                try {
+                  await fn();
+                  return { threw: false };
+                } catch (err) {
+                  return {
+                    threw: true,
+                    code: err && err.code ? String(err.code) : null,
+                    message: err && err.message ? String(err.message) : String(err),
+                  };
+                }
+              };
+              const syncRes = await capture(() => fs.writeFileSync(target, 'sync'));
+              const promRes = await capture(() => fs.promises.writeFile(target, 'prom'));
+              const fh = await fs.promises.open(target, 'w');
+              const handleRes = await capture(() => fh.writeFile('fh'));
+              await fh.close();
+              return { syncRes, promRes, handleRes };
+            });
             "#,
         )
         .unwrap();
@@ -2125,6 +2147,23 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("nonexistent-desktop-addon"));
+
+        adapters::set_test_saf_sync_error(Some("EIO: simulated SAF truncation refusal".into()));
+        let saf_resp = runtime_invoke_ipc("saf_error_propagation".into(), "[]".into());
+        adapters::set_test_saf_sync_error(None);
+        assert!(saf_resp.ok, "saf_error_propagation failed: {:?}", saf_resp.error);
+        for key in ["syncRes", "promRes", "handleRes"] {
+            assert_eq!(saf_resp.data[key]["threw"], true, "{key} did not throw");
+            assert_eq!(saf_resp.data[key]["code"], "EIO", "{key} missing EIO code");
+            assert!(
+                saf_resp.data[key]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("simulated SAF truncation refusal"),
+                "{key} missing SAF error message: {:?}",
+                saf_resp.data[key]
+            );
+        }
 
         // Verify IPC channel validation blocks empty / control-char channels
         let bad = runtime_invoke_ipc("".into(), "[]".into());

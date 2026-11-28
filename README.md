@@ -72,7 +72,7 @@ cargo build --release -p electron2apk-cli
   --specialize --install --run
 ```
 
-> **Runtime Selection Rules:** `--runtime-so <path>` overrides `ELECTRON2APK_RT_SO`, which overrides managed runtime selection. `--specialize` compiles into isolated per-feature directories (`target/specialized/<features>`), while ordinary builds verify the default `.so` exposes all 4 default features and automatically rebuild it if the shared directory was previously contaminated.
+> **Runtime Selection Rules:** `--runtime-so <path>` overrides `ELECTRON2APK_RT_SO`, which overrides managed runtime selection. `--specialize` compiles into isolated `<target-dir>/specialized/<features>` directories, while ordinary workspace builds invoke Cargo incrementally using Cargo's configured target directory and reported artifact path so `libelectron2apk_rt.so` stays source-current and verified against all 4 default feature markers.
 
 ---
 
