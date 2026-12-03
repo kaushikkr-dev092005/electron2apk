@@ -4,13 +4,10 @@ use asar_core::{stage_input, AppManifest};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
 pub struct BuildOptions {
@@ -26,12 +23,18 @@ pub struct BuildOptions {
     pub device: Option<String>,
     /// Repair workspace whose approved, hash-verified adapters are packaged.
     pub adapters: Option<PathBuf>,
+    pub ipc_allow: Option<PathBuf>,
+    pub touch: crate::touch::Features,
+    pub telemetry: bool,
+    pub signing_keystore: Option<PathBuf>,
+    pub parity_report: Option<PathBuf>,
 }
 
 #[derive(Debug)]
 pub struct BuildReport {
     pub manifest: AppManifest,
     pub adapters: Vec<String>,
+    pub parity: Option<String>,
     pub package_id: String,
     pub output_apk: PathBuf,
     pub apk_bytes: u64,
@@ -89,35 +92,61 @@ fn collect_files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
 
 pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, String> {
     let started = Instant::now();
-    let keystore = ensure_debug_keystore(tc)?;
-
-    let work_dir = std::env::temp_dir().join(format!(
-        "electron2apk-build-{}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(1),
-        TEMP_SEQ.fetch_add(1, Ordering::Relaxed),
-    ));
-    if work_dir.exists() {
-        let _ = fs::remove_dir_all(&work_dir);
-    }
-    fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let parity = opts.parity_report.as_deref().map(crate::parity::summary).transpose()?;
+    let work = tempfile::Builder::new()
+        .prefix("electron2apk-build-")
+        .tempdir()
+        .map_err(|e| format!("Failed creating build directory: {e}"))?;
+    let work_dir = work.path();
 
     let assets_app_dir = work_dir.join("assets/app");
     let staged = stage_input(&opts.input, &assets_app_dir)
         .map_err(|e| format!("Failed staging Electron input: {e}"))?;
 
     let manifest = staged.manifest;
-
-    // Approved compatibility adapters (verified against their approved SHA-256)
-    let adapters = match opts.adapters {
-        Some(ref ws) => {
-            let (dir, specs) = crate::repair::approved_adapter_set(ws)?;
-            electron2apk_rt::install_adapters(&dir, &assets_app_dir)?;
-            specs
+    for name in ["e2a-touch.json", "e2a-touch.js", "e2a-telemetry.json"] {
+        if assets_app_dir.join(name).exists() {
+            return Err(format!("The input contains the reserved file {name}"));
         }
+    }
+    if opts.touch.enabled() {
+        let features = serde_json::to_vec(&opts.touch).map_err(|e| e.to_string())?;
+        fs::write(assets_app_dir.join("e2a-touch.json"), features).map_err(|e| e.to_string())?;
+        fs::write(assets_app_dir.join("e2a-touch.js"), crate::touch::SCRIPT).map_err(|e| e.to_string())?;
+    }
+    if opts.telemetry {
+        fs::write(assets_app_dir.join("e2a-telemetry.json"), "true").map_err(|e| e.to_string())?;
+    }
+    let policy_path = assets_app_dir.join(e2a_scan::IPC_POLICY_ASSET);
+    if policy_path.exists() {
+        return Err(format!("The input contains the reserved file {}", e2a_scan::IPC_POLICY_ASSET));
+    }
+    let mut scan = e2a_scan::scan_app(&assets_app_dir, &manifest)
+        .map_err(|e| format!("IPC contract scan failed: {e}"))?;
+    if let Some(path) = &opts.ipc_allow {
+        let reviewed = fs::read(path).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        let reviewed = serde_json::from_slice(&reviewed)
+            .map_err(|e| format!("Invalid IPC allow-list {}: {e}", path.display()))?;
+        scan.ipc.allow_list.merge_reviewed(reviewed)?;
+    }
+    let policy = serde_json::to_vec(&serde_json::json!({
+        "schema": scan.ipc.schema,
+        "allowList": scan.ipc.allow_list,
+    })).map_err(|e| e.to_string())?;
+    if policy.len() > 4 * 1024 * 1024 {
+        return Err("IPC policy is too large to load in the Android runtime".into());
+    }
+    fs::write(policy_path, policy).map_err(|e| format!("Failed writing IPC policy: {e}"))?;
+    if scan.diagnostics.iter().any(|d| d.message.starts_with("Dynamic IPC channel")) {
+        eprintln!("Some IPC channels are dynamic. Review autopsy and supply reviewed names with --ipc-allow if needed.");
+    }
+
+    let adapter_dir = assets_app_dir.join(electron2apk_rt::ADAPTERS_DIR_NAME);
+    if adapter_dir.exists() {
+        return Err("The input contains the reserved top-level e2a-adapters directory. Package generated adapters with --adapters.".into());
+    }
+    let adapters = match &opts.adapters {
+        Some(ws) => crate::repair::stage_approved_adapters(ws, &adapter_dir)?,
         None => Vec::new(),
     };
 
@@ -125,7 +154,7 @@ pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, Str
         opts.runtime_so.as_deref(),
         opts.specialize,
         &manifest.compatibility.active_capabilities,
-        &work_dir,
+        work_dir,
     )?;
     let runtime_so_bytes = fs::metadata(&runtime_so)
         .map_err(|e| format!("Failed reading {}: {e}", runtime_so.display()))?
@@ -212,7 +241,11 @@ pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, Str
             &version_name,
             &manifest.main_script,
             &manifest.entry_html,
-            manifest.preload_script.as_deref(),
+            if scan.preloads.len() == 1 {
+                scan.preloads.first().map(String::as_str)
+            } else {
+                manifest.preload_script.as_deref()
+            },
             &manifest.background_color,
             &build_stamp,
             &caps_json,
@@ -313,39 +346,60 @@ pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, Str
         .arg(&aligned_apk);
     run_checked(c_align, "zipalign")?;
 
-    // 10. apksigner sign & verify
-    if let Some(parent) = opts.output.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // 10. Sign and verify in the output directory before publishing the APK.
+    let output_dir = opts
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
+    let output_stage = tempfile::tempdir_in(output_dir)
+        .map_err(|e| format!("Failed staging signed APK in {}: {e}", output_dir.display()))?;
+    let signed_apk = output_stage.path().join("signed.apk");
+    let (keystore, store_pass, key_pass, alias) = if let Some(path) = &opts.signing_keystore {
+        if !path.is_file() {
+            return Err(format!("Keystore not found at {}", path.display()));
         }
-    }
+        if std::env::var_os("ELECTRON2APK_KS_PASS").is_none() {
+            return Err("Set ELECTRON2APK_KS_PASS to unlock the supplied keystore".into());
+        }
+        let key_pass = if std::env::var_os("ELECTRON2APK_KEY_PASS").is_some() {
+            "env:ELECTRON2APK_KEY_PASS"
+        } else {
+            "env:ELECTRON2APK_KS_PASS"
+        };
+        (path.clone(), "env:ELECTRON2APK_KS_PASS", key_pass,
+            std::env::var("ELECTRON2APK_KEY_ALIAS").ok())
+    } else {
+        (ensure_debug_keystore(tc)?, "pass:android", "pass:android", Some("androiddebugkey".into()))
+    };
     let mut c_sign = tc.command(&tc.apksigner);
     c_sign
         .arg("sign")
         .arg("--ks")
         .arg(&keystore)
-        .args([
-            "--ks-pass",
-            "pass:android",
-            "--key-pass",
-            "pass:android",
-            "--ks-key-alias",
-            "androiddebugkey",
-        ])
-        .arg("--out")
-        .arg(&opts.output)
+        .args(["--ks-pass", store_pass, "--key-pass", key_pass]);
+    if let Some(alias) = alias {
+        c_sign.arg("--ks-key-alias").arg(alias);
+    }
+    c_sign.arg("--out")
+        .arg(&signed_apk)
         .arg(&aligned_apk);
     run_checked(c_sign, "apksigner sign")?;
 
     let mut c_verify = tc.command(&tc.apksigner);
-    c_verify.arg("verify").arg(&opts.output);
+    c_verify.arg("verify").arg(&signed_apk);
     run_checked(c_verify, "apksigner verify")?;
 
-    let apk_bytes = fs::metadata(&opts.output)
+    let mut c_check_align = tc.command(&tc.zipalign);
+    c_check_align.args(["-c", "-P", "16", "4"]).arg(&signed_apk);
+    run_checked(c_check_align, "zipalign verify")?;
+
+    let apk_bytes = fs::metadata(&signed_apk)
         .map_err(|e| e.to_string())?
         .len();
-
-    let _ = fs::remove_dir_all(&work_dir);
+    fs::rename(&signed_apk, &opts.output)
+        .map_err(|e| format!("Failed writing APK {}: {e}", opts.output.display()))?;
 
     if opts.install || opts.run {
         let adb = tc
@@ -381,6 +435,7 @@ pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, Str
     Ok(BuildReport {
         manifest,
         adapters,
+        parity,
         package_id,
         output_apk: opts.output.clone(),
         apk_bytes,
@@ -405,7 +460,8 @@ fn assemble_apk(
     let mut buf = Vec::new();
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().to_string();
+        // Windows aapt2 can write backslashes within asset paths. Android indexes ZIP paths with '/'.
+        let name = entry.name().replace('\\', "/");
         if entry.is_dir() {
             continue;
         }
@@ -445,4 +501,33 @@ fn assemble_apk(
 
     writer.finish().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembles_windows_assets_at_android_zip_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base.apk");
+        let dex = temp.path().join("classes.dex");
+        let runtime = temp.path().join("runtime.so");
+        let output = temp.path().join("output.apk");
+        let mut archive = ZipWriter::new(File::create(&base).unwrap());
+        archive.start_file(r"assets/app\e2a-ipc-policy.json", SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(b"ipc policy").unwrap();
+        archive.finish().unwrap();
+        fs::write(&dex, b"dex").unwrap();
+        fs::write(&runtime, b"runtime").unwrap();
+
+        assemble_apk(&base, &dex, &runtime, &output).unwrap();
+
+        let mut archive = ZipArchive::new(File::open(output).unwrap()).unwrap();
+        let mut policy = String::new();
+        archive.by_name("assets/app/e2a-ipc-policy.json").unwrap()
+            .read_to_string(&mut policy).unwrap();
+        assert_eq!(policy, "ipc policy");
+    }
 }

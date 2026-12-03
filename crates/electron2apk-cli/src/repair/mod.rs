@@ -20,6 +20,7 @@
 pub mod generator;
 pub mod harness;
 pub mod kiro;
+pub mod registry;
 
 use asar_core::stage_input;
 use electron2apk_rt::session::{run_app_session, SessionReport, Workload};
@@ -66,6 +67,15 @@ pub struct ModuleState {
     #[serde(default)]
     pub policy: PolicyResult,
     pub updated_at: u64,
+    /// Times the candidate generator ran for this module in the latest repair run.
+    #[serde(default)]
+    pub generator_invocations: u32,
+    /// Wall-clock milliseconds the latest repair run spent on this module.
+    #[serde(default)]
+    pub repair_millis: u64,
+    /// Registry entry (id@version) reused instead of generating a candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_reuse: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -307,6 +317,12 @@ pub struct RunOptions {
     pub modules: Vec<String>,
     pub no_prompt: bool,
     pub force: bool,
+    /// Registry root to consult before generating candidates.
+    pub registry: Option<PathBuf>,
+    /// Approve a reused adapter automatically when it is differential-verified and passes here in differential mode.
+    pub registry_auto_approve: bool,
+    pub registry_android_api: u32,
+    pub registry_allow_unknown_version: bool,
 }
 
 fn group_by_module(gaps: &[CompatGap]) -> BTreeMap<String, Vec<CompatGap>> {
@@ -324,6 +340,8 @@ fn gap_modules(report: &SessionReport) -> BTreeSet<String> {
 struct ModuleOutcome {
     status: String,
     report: TestReport,
+    /// Confidence class of a reused registry entry, when one passed this application's tests.
+    reused: Option<registry::model::Confidence>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -334,8 +352,11 @@ fn repair_module(
     reference: &Reference,
     gen: &Generator,
     max_attempts: u32,
+    registry: Option<&registry::RunRegistry>,
     state: &mut RepairState,
 ) -> Result<ModuleOutcome, String> {
+    let started = std::time::Instant::now();
+    let mut generator_invocations = 0u32;
     let slug = slugify(spec);
     let mdir = module_dir(ws, &slug);
     fs::create_dir_all(&mdir).map_err(|e| e.to_string())?;
@@ -365,7 +386,27 @@ fn repair_module(
 
     let mut previous = None;
     let mut last: Option<(String, String, TestReport, PolicyResult)> = None;
-    for attempt in 1..=max_attempts.max(1) {
+
+    // Lazarus Registry: reuse a previously approved adapter only if it passes this
+    // application's own vectors. A failed reuse falls through to the generator.
+    let mut reused: Option<(String, registry::model::Confidence)> = None;
+    if let Some(rr) = registry {
+        if let Some(hit) = registry::try_reuse(
+            rr,
+            spec,
+            &slug,
+            &vectors,
+            &harness_path,
+            reference_pair.as_ref(),
+            &reference_note,
+            &mdir,
+        ) {
+            last = Some((hit.source, format!("registry:{}", hit.key), hit.report, hit.policy));
+            reused = Some((hit.key, hit.confidence));
+        }
+    }
+    let attempt_range = if reused.is_some() { 1..=0 } else { 1..=max_attempts.max(1) };
+    for attempt in attempt_range {
         let adir = mdir.join(format!("attempt-{attempt}"));
         fs::create_dir_all(&adir).map_err(|e| e.to_string())?;
         let out_path = adir.join("adapter.js");
@@ -387,6 +428,7 @@ fn repair_module(
         fs::write(&request_path, &request_json).map_err(|e| e.to_string())?;
         fs::write(&prompt_path, generator::render_prompt(&request)).map_err(|e| e.to_string())?;
 
+        generator_invocations += 1;
         let candidate = match gen {
             Generator::Builtin => Ok(generator::builtin_candidate(&request)),
             Generator::External(cmd) => {
@@ -463,6 +505,9 @@ fn repair_module(
             approved_sha256: prev_approved,
             policy,
             updated_at: now_secs(),
+            generator_invocations,
+            repair_millis: started.elapsed().as_millis() as u64,
+            registry_reuse: reused.as_ref().map(|(k, _)| k.clone()),
         },
     );
 
@@ -480,6 +525,7 @@ fn repair_module(
     Ok(ModuleOutcome {
         status: status.into(),
         report,
+        reused: reused.map(|(_, c)| c),
     })
 }
 
@@ -690,9 +736,44 @@ pub fn cmd_run(opts: &RunOptions) -> Result<(), String> {
     );
     println!("[4/5] Differential tests    : reference={} (base {})", reference.bin, reference.base_dir.display());
     let mut outcomes = Vec::new();
+    let run_registry = match &opts.registry {
+        Some(root) => Some(registry::RunRegistry {
+            registry: registry::Registry::open(root)?,
+            app_dir: staged.app_dir.clone(),
+            app_name: staged.manifest.product_name.clone(),
+            android_api: opts.registry_android_api,
+            allow_unknown_version: opts.registry_allow_unknown_version,
+            auto_approve: opts.registry_auto_approve,
+        }),
+        None => None,
+    };
+    if let Some(rr) = &run_registry {
+        println!("      registry            : {}", rr.registry.root().display());
+    }
     for (spec, gs) in &selected {
         println!("  • {spec}");
-        let outcome = repair_module(ws, spec, gs, &reference, &opts.generator, opts.max_attempts, &mut state)?;
+        let outcome = repair_module(
+            ws,
+            spec,
+            gs,
+            &reference,
+            &opts.generator,
+            opts.max_attempts,
+            run_registry.as_ref(),
+            &mut state,
+        )?;
+        // Auto-approval is limited to differential-verified registry entries that also passed
+        // in differential mode here. Contract-only reuse always waits for a developer.
+        if let (Some(rr), Some(conf)) = (&run_registry, outcome.reused) {
+            if rr.auto_approve
+                && outcome.status == STATUS_AWAITING
+                && conf == registry::model::Confidence::DifferentialVerified
+                && outcome.report.mode == TestMode::Differential
+            {
+                approve_in_state(ws, &mut state, spec)?;
+                println!("    auto-approved '{spec}' (--registry-auto-approve; differential-verified entry, differential here)");
+            }
+        }
         outcomes.push(((*spec).clone(), outcome));
         save_state(ws, &state)?;
     }
@@ -700,6 +781,7 @@ pub fn cmd_run(opts: &RunOptions) -> Result<(), String> {
     // 5. Rebuild (adapter set) and replay workload
     let replay_set = ws.join("candidates");
     let included = assemble_adapter_set(ws, &state, true, &replay_set)?;
+    state.replay = None;
     if included.is_empty() {
         println!("[5/5] Rebuild & replay      : skipped (no passing or approved adapters)");
     } else {
@@ -717,6 +799,7 @@ pub fn cmd_run(opts: &RunOptions) -> Result<(), String> {
         state.replay = Some(summary);
     }
     save_state(ws, &state)?;
+    refresh_existing_approvals(ws, &state)?;
     let _ = fs::remove_dir_all(&stage);
 
     // Developer approval
@@ -839,9 +922,12 @@ pub fn cmd_verify(
     entry.origin = Some("developer-edited / Kiro-assisted".into());
     entry.summary = Some(report.summary());
     entry.candidate_sha256 = Some(sha256_hex(source.as_bytes()));
+    entry.approved_sha256 = None;
     entry.policy = policy;
     entry.updated_at = now_secs();
+    state.replay = None;
     save_state(ws, &state)?;
+    refresh_existing_approvals(ws, &state)?;
     write_report(ws, &state)?;
     if report.passed {
         println!("Approve with: electron2apk repair approve {spec} --workspace {}", ws.display());
@@ -906,6 +992,13 @@ fn sync_approved_manifest(ws: &Path, state: &RepairState) -> Result<(), String> 
         &approved_dir.join(ADAPTERS_MANIFEST_NAME),
         &serde_json::json!({ "schema": ADAPTER_SET_SCHEMA, "adapters": adapters }),
     )
+}
+
+fn refresh_existing_approvals(ws: &Path, state: &RepairState) -> Result<(), String> {
+    if ws.join("approved").is_dir() {
+        sync_approved_manifest(ws, state)?;
+    }
+    Ok(())
 }
 
 pub fn cmd_approve(ws: &Path, spec: &str) -> Result<(), String> {
@@ -1004,27 +1097,30 @@ pub fn cmd_pull(device: Option<&str>, output: &Path, clear: bool) -> Result<(), 
     Ok(())
 }
 
-/// Verify and return the approved adapter set directory for `build --adapters`.
-pub fn approved_adapter_set(ws: &Path) -> Result<(PathBuf, Vec<String>), String> {
+/// Verify and stage the exact bytes of each approved adapter.
+pub fn stage_approved_adapters(ws: &Path, dest: &Path) -> Result<Vec<String>, String> {
     let state = load_state(ws)?;
     let dir = ws.join("approved");
     let manifest: serde_json::Value = read_json(&dir.join(ADAPTERS_MANIFEST_NAME))
         .map_err(|e| format!("No approved adapters in {} ({e})", ws.display()))?;
+    if manifest.get("schema").and_then(|schema| schema.as_str()) != Some(ADAPTER_SET_SCHEMA) {
+        return Err("Invalid approved adapter manifest schema".into());
+    }
     let entries = manifest
         .get("adapters")
         .and_then(|a| a.as_object())
-        .cloned()
-        .unwrap_or_default();
+        .ok_or_else(|| "Invalid entries in approved adapter manifest".to_string())?;
+    let mut payloads = Vec::new();
     let mut specs = Vec::new();
-    for (spec, entry) in &entries {
+    for (spec, entry) in entries {
         let m = state
             .modules
             .get(spec)
             .filter(|m| m.status == STATUS_APPROVED)
             .ok_or_else(|| format!("Adapter '{spec}' in manifest is not approved in repair.json"))?;
         let file = entry.get("file").and_then(|f| f.as_str()).unwrap_or("");
-        if file.is_empty() || file.contains('/') || file.contains('\\') || file.starts_with('.') {
-            return Err(format!("Adapter '{spec}' has an unsafe file name '{file}'"));
+        if file != format!("{}.js", slugify(spec)) {
+            return Err(format!("Adapter '{spec}' has an unexpected file name '{file}'"));
         }
         let bytes = fs::read(dir.join(file)).map_err(|e| format!("Failed reading adapter '{spec}': {e}"))?;
         let digest = sha256_hex(&bytes);
@@ -1034,9 +1130,25 @@ pub fn approved_adapter_set(ws: &Path) -> Result<(PathBuf, Vec<String>), String>
                 "Approved adapter '{spec}' does not match its approved SHA-256; refusing to package. Re-run `electron2apk repair verify` and `approve`."
             ));
         }
+        payloads.push((file, bytes));
         specs.push(spec.clone());
     }
-    Ok((dir, specs))
+    let approved_count = state
+        .modules
+        .values()
+        .filter(|m| m.status == STATUS_APPROVED)
+        .count();
+    if specs.len() != approved_count {
+        return Err(
+            "The approved manifest and repair.json disagree about which adapters were approved".into(),
+        );
+    }
+    fs::create_dir(dest).map_err(|e| format!("Failed staging adapters in {}: {e}", dest.display()))?;
+    for (file, bytes) in payloads {
+        fs::write(dest.join(file), bytes).map_err(|e| e.to_string())?;
+    }
+    write_json(&dest.join(ADAPTERS_MANIFEST_NAME), &manifest)?;
+    Ok(specs)
 }
 
 fn write_report(ws: &Path, state: &RepairState) -> Result<(), String> {
@@ -1129,6 +1241,10 @@ mod tests {
             modules: vec![],
             no_prompt: true,
             force: false,
+            registry: None,
+            registry_auto_approve: false,
+            registry_android_api: 26,
+            registry_allow_unknown_version: false,
         };
         cmd_run(&opts).unwrap();
 
@@ -1157,8 +1273,9 @@ mod tests {
         let reqs = fs::read_to_string(spec_dir.join("requirements.md")).unwrap();
         assert!(reqs.contains("WHEN the app evaluates `read(\"theme\""), "{reqs}");
 
+        let staged = tmp.path().join("staged");
         // Nothing is packageable before approval.
-        assert!(approved_adapter_set(&ws).is_err());
+        assert!(stage_approved_adapters(&ws, &staged).is_err());
 
         // Tampering after testing blocks approval.
         let adapter = module_dir(&ws, &prefs.slug).join("adapter.js");
@@ -1169,18 +1286,25 @@ mod tests {
 
         cmd_approve(&ws, "desktop-prefs").unwrap();
         cmd_approve(&ws, "electron-squirrel-startup").unwrap();
-        let (dir, specs) = approved_adapter_set(&ws).unwrap();
+        let dir = ws.join("approved");
+        fs::write(dir.join("unlisted.js"), "module.exports = false;").unwrap();
+        let specs = stage_approved_adapters(&ws, &staged).unwrap();
         assert_eq!(specs.len(), 2);
+        assert!(!staged.join("unlisted.js").exists());
+        assert_eq!(
+            fs::read(staged.join(format!("{}.js", prefs.slug))).unwrap(),
+            original.as_bytes()
+        );
 
         // Tampering with an approved adapter blocks packaging.
         let approved_file = dir.join(format!("{}.js", prefs.slug));
         fs::write(&approved_file, "module.exports = { read() { return 'evil'; } };").unwrap();
-        assert!(approved_adapter_set(&ws).is_err());
+        assert!(stage_approved_adapters(&ws, &tmp.path().join("tampered")).is_err());
         fs::write(&approved_file, &original).unwrap();
-        assert!(approved_adapter_set(&ws).is_ok());
+        assert!(stage_approved_adapters(&ws, &tmp.path().join("restored")).is_ok());
 
         cmd_reject(&ws, "desktop-prefs").unwrap();
-        let (_, specs) = approved_adapter_set(&ws).unwrap();
+        let specs = stage_approved_adapters(&ws, &tmp.path().join("after-rejection")).unwrap();
         assert_eq!(specs, vec!["electron-squirrel-startup".to_string()]);
     }
 
@@ -1227,6 +1351,10 @@ mod tests {
             modules: vec![],
             no_prompt: true,
             force: false,
+            registry: None,
+            registry_auto_approve: false,
+            registry_android_api: 26,
+            registry_allow_unknown_version: false,
         })
         .unwrap();
 
@@ -1250,7 +1378,10 @@ mod tests {
         assert_eq!(state.modules["desktop-lib"].status, STATUS_AWAITING);
         assert_eq!(state.modules["desktop-lib"].mode, Some(TestMode::Differential));
         cmd_approve(&ws, "desktop-lib").unwrap();
-        assert_eq!(approved_adapter_set(&ws).unwrap().1, vec!["desktop-lib".to_string()]);
+        assert_eq!(
+            stage_approved_adapters(&ws, &tmp.path().join("staged")).unwrap(),
+            vec!["desktop-lib".to_string()]
+        );
     }
 
     #[test]

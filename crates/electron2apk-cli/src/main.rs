@@ -1,7 +1,13 @@
 mod apk_builder;
+mod inspector;
+mod parity;
+mod passport;
 mod repair;
+mod reports;
+mod ship;
 mod templates;
 mod toolchain;
+mod touch;
 
 use apk_builder::{build_apk, BuildOptions};
 use asar_core::{
@@ -36,6 +42,57 @@ enum Commands {
     Inspect {
         /// Path to app.asar, MyApp.dmg, MyApp.zip, MyApp.app, or unpacked Electron folder
         input: PathBuf,
+    },
+    /// Scan Electron and Node API use and emit the typed IPC contract
+    Autopsy {
+        input: PathBuf,
+        #[arg(long, value_enum, default_value = "text")]
+        format: reports::ReportFormat,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Compare the actual Electron input, extracted payload, and APK sizes
+    Bloat {
+        input: PathBuf,
+        apk: PathBuf,
+    },
+    /// Compare seeded generated cases in Node.js and the Boa runtime
+    Parity {
+        #[arg(long, default_value_t = 2026)]
+        seed: u64,
+        #[arg(long, default_value_t = 32)]
+        cases: usize,
+        #[arg(long, default_value = "dist/parity")]
+        output: PathBuf,
+        /// Add the large-buffer boundary case
+        #[arg(long)]
+        large_buffer: bool,
+    },
+    /// Build a verified APK and offer it over a one-download LAN link
+    Ship {
+        input: PathBuf,
+        #[arg(long)]
+        keystore: Option<PathBuf>,
+        #[arg(long)]
+        touch: bool,
+        #[arg(long)]
+        adb: bool,
+        #[arg(short, long, default_value = "dist/ship.apk")]
+        output: PathBuf,
+        #[arg(long)]
+        bind: Option<std::net::IpAddr>,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long, default_value_t = 180)]
+        timeout: u64,
+    },
+    /// Inspect opt-in IPC and memory telemetry from Android logcat
+    Inspector {
+        #[arg(long)]
+        device: Option<String>,
+        /// Summarize a telemetry log file instead of attaching to a device
+        #[arg(long)]
+        replay: Option<PathBuf>,
     },
     /// Run differential conformance tests comparing host Node.js vs electron2apk (Rust + Boa)
     Conformance {
@@ -88,12 +145,270 @@ enum Commands {
         /// Package developer-approved compatibility adapters from a repair workspace
         #[arg(long, value_name = "REPAIR_WORKSPACE")]
         adapters: Option<PathBuf>,
+        /// JSON file with reviewed exact invoke, send, or receive channel names
+        #[arg(long, value_name = "JSON")]
+        ipc_allow: Option<PathBuf>,
+        /// Add the opt-in touch overlay
+        #[arg(long)]
+        touch: bool,
+        /// Comma-separated selection of menus, shortcuts, gestures, and back
+        #[arg(long, requires = "touch")]
+        touch_features: Option<String>,
+        /// Enable structured IPC and memory telemetry for the inspector
+        #[arg(long)]
+        telemetry: bool,
+        /// Include a generated parity report summary in the build result
+        #[arg(long)]
+        parity_report: Option<PathBuf>,
     },
     /// Autonomous Compatibility Repair Engine: capture gaps, generate + differentially test adapters
     Repair {
         #[command(subcommand)]
         action: RepairAction,
     },
+    /// TrustDNA: signed compatibility passport for a built APK
+    Passport {
+        #[command(subcommand)]
+        action: PassportAction,
+    },
+    /// Lazarus Registry: signed, versioned store of approved compatibility adapters
+    Registry {
+        /// Registry directory (default: $E2A_REGISTRY or ~/.electron2apk/registry)
+        #[arg(long, global = true, value_name = "DIR")]
+        root: Option<PathBuf>,
+        #[command(subcommand)]
+        action: RegistryAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PassportAction {
+    /// Inspect an APK and write a signed passport, reports, SBOM, and verification manifest
+    Generate {
+        apk: PathBuf,
+        #[arg(short, long, default_value = "dist/passport")]
+        output: PathBuf,
+        /// Original Electron input, used for the input hash and static analysis
+        #[arg(long)]
+        input: Option<PathBuf>,
+        /// Registry directory: its identity signs the passport and its entries link adapter provenance
+        #[arg(long, value_name = "DIR")]
+        registry: Option<PathBuf>,
+        /// Hex signing key file (alternative to --registry)
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Attach a file as evidence: category=path (hashed, not interpreted). Repeatable
+        #[arg(long = "evidence")]
+        evidence: Vec<String>,
+    },
+    /// Check a passport against an APK: signature, trusted signer, APK hash, recorded facts
+    Verify {
+        apk: PathBuf,
+        passport: PathBuf,
+        /// Trusted public key (hex or file). Repeatable
+        #[arg(long = "trusted-key")]
+        trusted_key: Vec<String>,
+        /// Also trust the keys in this registry
+        #[arg(long, value_name = "DIR")]
+        registry: Option<PathBuf>,
+        /// Accept a valid signature from a signer that is not trusted
+        #[arg(long)]
+        allow_untrusted: bool,
+    },
+    /// Print a passport
+    Inspect { passport: PathBuf },
+    /// List the differences between two passports
+    Compare { a: PathBuf, b: PathBuf },
+    /// Render a passport as md, html, cyclonedx, or manifest
+    Export {
+        passport: PathBuf,
+        #[arg(long, default_value = "md")]
+        format: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RegistryAction {
+    /// Create the registry and its local signing identity
+    Init,
+    /// List registered adapters
+    List,
+    /// Search adapters by module name or API signature
+    Search { query: String },
+    /// Publish a developer-approved adapter from a repair workspace
+    Publish {
+        /// Repair workspace holding the approved adapter
+        workspace: PathBuf,
+        /// Module specifier, e.g. electron-store
+        module: String,
+        /// Adapter version (default: next patch, or 1.0.0)
+        #[arg(long)]
+        version: Option<String>,
+        /// Semver range of the desktop module versions this adapter was tested for
+        #[arg(long, default_value = "*")]
+        module_versions: String,
+        #[arg(long, default_value_t = 26)]
+        min_android_api: u32,
+        /// Native capability the adapter needs (repeatable)
+        #[arg(long = "capability")]
+        capabilities: Vec<String>,
+        /// Known limitation to record (repeatable)
+        #[arg(long = "limitation")]
+        limitations: Vec<String>,
+        /// Required adapter as id@semver-range (repeatable)
+        #[arg(long = "depends-on")]
+        depends_on: Vec<String>,
+    },
+    /// Check signature, source hash, policy gate, constraints, and revocation for id@version
+    Verify {
+        target: String,
+        /// Move the entry to quarantine if an integrity check fails
+        #[arg(long)]
+        quarantine: bool,
+    },
+    /// Show which registry adapters could apply to an application's unresolved modules
+    Resolve {
+        input: PathBuf,
+        #[arg(long, default_value_t = 26)]
+        android_api: u32,
+        #[arg(long)]
+        allow_unknown_version: bool,
+    },
+    /// Import signed entries from another registry directory
+    Sync {
+        from: PathBuf,
+        /// Also apply the remote's revocations
+        #[arg(long)]
+        apply_revocations: bool,
+    },
+    /// Revoke id@version so it can no longer be reused
+    Revoke {
+        target: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Cap resolution at the previous non-revoked version of an adapter
+    Rollback { id: String },
+    /// Add a trusted signer (public key hex or .pub file)
+    Trust { key: String },
+    /// Show registry counts and recorded reuse events
+    Stats,
+}
+
+fn cmd_passport(action: PassportAction) -> Result<(), String> {
+    match action {
+        PassportAction::Generate { apk, output, input, registry, key, evidence } => {
+            let evidence = evidence.iter().map(|e| passport::parse_evidence_arg(e)).collect::<Result<Vec<_>, _>>()?;
+            passport::cmd_generate(&passport::GenerateOptions { apk, output_dir: output, input, registry, key, evidence })
+        }
+        PassportAction::Verify { apk, passport: p, trusted_key, registry, allow_untrusted } => {
+            let keys = passport::trusted_keys_from(&trusted_key, registry.as_deref())?;
+            passport::cmd_verify(&apk, &p, &keys, allow_untrusted)
+        }
+        PassportAction::Inspect { passport: p } => passport::cmd_inspect(&p),
+        PassportAction::Compare { a, b } => passport::cmd_compare(&a, &b),
+        PassportAction::Export { passport: p, format, output } => passport::cmd_export(&p, &format, output.as_deref()),
+    }
+}
+
+fn cmd_registry(root: Option<PathBuf>, action: RegistryAction) -> Result<(), String> {
+    use repair::registry::{self as reg, PublishOutcome, PublishRequest, Registry};
+    let root = root.unwrap_or_else(reg::default_root);
+    if let RegistryAction::Init = action {
+        let r = Registry::init(&root)?;
+        println!("Registry ready at {}", r.root().display());
+        println!("  signing key id : {}", r.local_key_id()?);
+        println!("  The private key is stored in identity/signing.key and is never synced or exported.");
+        return Ok(());
+    }
+    let r = Registry::open(&root)?;
+    match action {
+        RegistryAction::Init => Ok(()),
+        RegistryAction::List => reg::cmd_list(&r, None),
+        RegistryAction::Search { query } => reg::cmd_list(&r, Some(&query)),
+        RegistryAction::Publish {
+            workspace,
+            module,
+            version,
+            module_versions,
+            min_android_api,
+            capabilities,
+            limitations,
+            depends_on,
+        } => {
+            let mut dependencies = Vec::new();
+            for d in depends_on {
+                let (id, req) = d.split_once('@').ok_or_else(|| format!("--depends-on '{d}' must look like id@range"))?;
+                dependencies.push(reg::model::Dependency { id: id.into(), req: req.into() });
+            }
+            match r.publish(&PublishRequest {
+                workspace: &workspace,
+                spec: &module,
+                version,
+                module_versions,
+                min_android_api,
+                capabilities,
+                limitations,
+                dependencies,
+            })? {
+                PublishOutcome::Published(e) => {
+                    println!("Published {} [{}]", e.key(), e.evidence.confidence().label());
+                    println!("  source sha256 : {}", e.source_sha256);
+                    println!("  evidence      : {}", e.evidence.summary);
+                    for l in &e.known_limitations {
+                        println!("  limitation    : {l}");
+                    }
+                    Ok(())
+                }
+                PublishOutcome::Duplicate(k) => {
+                    println!("Already registered as {k} (identical source bytes); nothing new published.");
+                    Ok(())
+                }
+            }
+        }
+        RegistryAction::Verify { target, quarantine } => reg::cmd_verify(&r, &target, quarantine),
+        RegistryAction::Resolve { input, android_api, allow_unknown_version } => {
+            reg::cmd_resolve(&r, &input, android_api, allow_unknown_version)
+        }
+        RegistryAction::Sync { from, apply_revocations } => {
+            let rep = r.sync_from(&from, apply_revocations)?;
+            println!("Sync from {}", from.display());
+            println!("  imported    : {}", rep.imported.len());
+            for k in &rep.imported {
+                println!("    + {k}");
+            }
+            println!("  duplicates  : {}", rep.duplicates.len());
+            println!("  quarantined : {}", rep.quarantined.len());
+            for (k, why) in &rep.quarantined {
+                println!("    ! {k}: {why}");
+            }
+            if !rep.revocations_applied.is_empty() {
+                println!("  revocations applied : {}", rep.revocations_applied.join(", "));
+            }
+            if !rep.revocations_skipped.is_empty() {
+                println!("  revocations NOT applied (use --apply-revocations): {}", rep.revocations_skipped.join(", "));
+            }
+            Ok(())
+        }
+        RegistryAction::Revoke { target, reason } => {
+            let key = r.revoke(&target, &reason)?;
+            println!("Revoked {key}: {reason}");
+            Ok(())
+        }
+        RegistryAction::Rollback { id } => {
+            let to = r.rollback(&id)?;
+            println!("Resolution for '{id}' is now capped at {to}");
+            Ok(())
+        }
+        RegistryAction::Trust { key } => {
+            let id = r.trust_key(&key)?;
+            println!("Trusted signer {id}");
+            Ok(())
+        }
+        RegistryAction::Stats => reg::cmd_stats(&r),
+    }
 }
 
 #[derive(Subcommand)]
@@ -132,6 +447,18 @@ enum RepairAction {
         /// Regenerate modules that were already approved or rejected
         #[arg(long)]
         force: bool,
+        /// Consult this Lazarus Registry before generating (reuse needs verification and a passing run here)
+        #[arg(long, value_name = "DIR")]
+        registry: Option<PathBuf>,
+        /// Approve a reused adapter automatically only if it is differential-verified and passes differentially here
+        #[arg(long, requires = "registry")]
+        registry_auto_approve: bool,
+        /// Target Android API level used for registry compatibility checks
+        #[arg(long, default_value_t = 26)]
+        android_api: u32,
+        /// Let registry entries apply when the application's module version cannot be determined
+        #[arg(long)]
+        allow_unknown_version: bool,
     },
     /// Re-test a module's adapter.js after editing it (e.g. via the generated Kiro spec)
     Verify {
@@ -187,7 +514,15 @@ fn cmd_repair(action: RepairAction) -> Result<(), String> {
             modules,
             no_prompt,
             force,
+            registry,
+            registry_auto_approve,
+            android_api,
+            allow_unknown_version,
         } => repair::cmd_run(&repair::RunOptions {
+            registry,
+            registry_auto_approve,
+            registry_android_api: android_api,
+            registry_allow_unknown_version: allow_unknown_version,
             input,
             workspace,
             gaps_files: gaps,
@@ -404,6 +739,14 @@ fn cmd_conformance(suite: &Path, report_out: &Path) -> Result<(), String> {
     let rt_cases: Vec<ConformanceCase> = serde_json::from_str(&rt_json)
         .map_err(|e| format!("Failed parsing electron2apk JSON output: {e}"))?;
 
+    if node_cases.is_empty() || node_cases.len() != rt_cases.len() {
+        return Err(format!(
+            "Expected matching nonempty conformance results. Node returned {} case(s), and the runtime returned {}.",
+            node_cases.len(),
+            rt_cases.len()
+        ));
+    }
+
     let mut per_cat: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut mismatches = Vec::new();
 
@@ -417,13 +760,9 @@ fn cmd_conformance(suite: &Path, report_out: &Path) -> Result<(), String> {
         }
     }
 
-    let total = node_cases.len().min(rt_cases.len());
+    let total = node_cases.len();
     let passed = total - mismatches.len();
-    let pct = if total == 0 {
-        0.0
-    } else {
-        (passed as f64 / total as f64) * 100.0
-    };
+    let pct = (passed as f64 / total as f64) * 100.0;
 
     println!("electron2apk differential conformance (Node.js {node_ver} vs Rust + Boa)");
     println!("---------------------------------------------------------------------");
@@ -435,7 +774,7 @@ fn cmd_conformance(suite: &Path, report_out: &Path) -> Result<(), String> {
     let mut md = String::new();
     md.push_str("# `electron2apk` Differential Conformance Report\n\n");
     md.push_str(&format!(
-        "Differential execution of [suite.mjs]({}) on host **Node.js `{node_ver}`** vs **`android-rt` (`BoaMainEngine`)**.\n\n",
+        "Differential execution of `{}` on host **Node.js `{node_ver}`** vs **`android-rt` (`BoaMainEngine`)**.\n\n",
         suite.display()
     ));
     md.push_str(&format!("**Result:** **{passed}/{total} ({pct:.1}%) identical**\n\n"));
@@ -472,8 +811,27 @@ fn main() {
     let res = match cli.command {
         Commands::Doctor => cmd_doctor(),
         Commands::Inspect { input } => cmd_inspect(&input),
+        Commands::Autopsy { input, format, output } => {
+            reports::autopsy(&input, format, output.as_deref())
+        }
+        Commands::Bloat { input, apk } => reports::bloat(&input, &apk),
+        Commands::Parity { seed, cases, output, large_buffer } => {
+            parity::run(seed, cases, &output, large_buffer)
+        }
+        Commands::Ship { input, keystore, touch: enable_touch, adb, output, bind, port, timeout } => {
+            ship::run(BuildOptions {
+                input, output, runtime_so: None, package_id: None, app_name: None,
+                mobile_adapt: true, specialize: false, install: adb, run: false,
+                device: None, adapters: None, ipc_allow: None,
+                touch: touch::Features::parse(enable_touch, None).unwrap_or_default(),
+                telemetry: false, signing_keystore: keystore, parity_report: None,
+            }, bind, port, timeout)
+        }
+        Commands::Inspector { device, replay } => inspector::run(device.as_deref(), replay.as_deref()),
         Commands::Conformance { suite, report } => cmd_conformance(&suite, &report),
         Commands::Repair { action } => cmd_repair(action),
+        Commands::Registry { root, action } => cmd_registry(root, action),
+        Commands::Passport { action } => cmd_passport(action),
         Commands::PackAsar { dir, output } => pack_asar(&dir, &output)
             .map(|info| {
                 println!(
@@ -497,6 +855,11 @@ fn main() {
             run,
             device,
             adapters,
+            ipc_allow,
+            touch,
+            touch_features,
+            telemetry,
+            parity_report,
         } => Toolchain::discover().and_then(|tc| {
             let report = build_apk(
                 &tc,
@@ -512,6 +875,11 @@ fn main() {
                     run,
                     device,
                     adapters,
+                    ipc_allow,
+                    touch: touch::Features::parse(touch, touch_features.as_deref())?,
+                    telemetry,
+                    signing_keystore: None,
+                    parity_report,
                 },
             )?;
             println!("Built Android APK successfully!");
@@ -535,6 +903,9 @@ fn main() {
                     report.adapters.len(),
                     report.adapters.join(", ")
                 );
+            }
+            if let Some(parity) = report.parity {
+                println!("  Parity       : {parity}");
             }
             println!("  Output APK   : {}", report.output_apk.display());
             println!(

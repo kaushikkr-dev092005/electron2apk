@@ -2,10 +2,14 @@ mod adapters;
 mod bootstrap;
 mod engine;
 pub mod gaps;
+mod ipc_policy;
+#[cfg(target_os = "android")]
+mod memory;
 mod module_loader;
-#[cfg(feature = "pty")]
+#[cfg(all(feature = "pty", unix))]
 mod pty;
 pub mod session;
+mod touch;
 
 pub use gaps::{CompatGap, GapEvent};
 
@@ -87,6 +91,8 @@ pub struct TelemetrySnapshot {
     pub last_ipc_us: u64,
     pub total_ipc_us: u64,
     pub compat_gaps_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_heap_bytes: Option<u64>,
 }
 
 enum RuntimeCmd {
@@ -109,12 +115,12 @@ enum RuntimeCmd {
         channel: String,
         args_json: String,
     },
-    #[cfg(feature = "pty")]
+    #[cfg(all(feature = "pty", unix))]
     PtyData {
         id: u32,
         data: String,
     },
-    #[cfg(feature = "pty")]
+    #[cfg(all(feature = "pty", unix))]
     PtyExit {
         id: u32,
         exit_code: i32,
@@ -148,9 +154,11 @@ struct WorkerState {
     app_name: String,
     app_version: String,
     allowed_caps: HashSet<String>,
+    ipc_policy: Option<ipc_policy::IpcPolicy>,
+    touch: touch::Features,
     window_cfg: WindowConfig,
     clipboard_text: String,
-    pending_ipc: HashMap<u64, mpsc::Sender<IpcResponse>>,
+    pending_ipc: HashMap<u64, PendingInvoke>,
     timers: Vec<TimerEntry>,
     compat_gaps: Vec<CompatGap>,
     compat_gaps_counter: Option<Arc<AtomicU64>>,
@@ -160,6 +168,19 @@ struct WorkerState {
     cmd_tx: mpsc::Sender<RuntimeCmd>,
     next_req_id: u64,
     uuid_seq: u64,
+}
+
+struct PendingInvoke {
+    reply: mpsc::Sender<IpcResponse>,
+    started: Instant,
+    deadline: Instant,
+}
+
+// The Android picker may wait for the user for up to 180 seconds.
+const IPC_HANDLER_TIMEOUT: Duration = Duration::from_secs(185);
+
+fn ipc_failure(error: impl Into<String>) -> IpcResponse {
+    IpcResponse { ok: false, data: serde_json::Value::Null, error: Some(error.into()), duration_us: 0 }
 }
 
 thread_local! {
@@ -257,31 +278,53 @@ fn validate_ipc_channel(channel: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn normalize_path(base: &Path, input: &str) -> Result<PathBuf, String> {
-    let raw = Path::new(input);
-    let mut joined = if raw.is_absolute() {
-        PathBuf::new()
-    } else {
-        base.to_path_buf()
-    };
+fn allow_app_ipc(channel: &str, direction: ipc_policy::Direction) -> bool {
+    validate_ipc_channel(channel).is_ok()
+        && !channel.starts_with("__e2a:")
+        && with_state(|state| {
+            state.ipc_policy.as_ref().is_none_or(|policy| policy.allows(direction, channel))
+        })
+}
 
-    for comp in raw.components() {
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut joined = PathBuf::new();
+    for comp in path.components() {
         match comp {
-            Component::RootDir => joined.push("/"),
-            Component::Normal(p) => joined.push(p),
             Component::CurDir => {}
             Component::ParentDir => {
                 joined.pop();
             }
-            Component::Prefix(_) => {}
+            #[cfg(windows)]
+            Component::Prefix(prefix) => match prefix.kind() {
+                std::path::Prefix::VerbatimDisk(drive) => {
+                    joined.push(format!("{}:", char::from(drive)));
+                }
+                std::path::Prefix::VerbatimUNC(server, share) => {
+                    let mut root = std::ffi::OsString::from(r"\\");
+                    root.push(server);
+                    root.push(r"\");
+                    root.push(share);
+                    joined.push(root);
+                }
+                _ => joined.push(prefix.as_os_str()),
+            },
+            _ => joined.push(comp.as_os_str()),
         }
     }
+    joined
+}
 
-    Ok(joined)
+fn path_for_js(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.into_owned()
+    }
 }
 
 fn resolve_sandbox_path(state: &WorkerState, input: &str) -> Result<PathBuf, String> {
-    let resolved = normalize_path(&state.app_dir, input)?;
+    let resolved = normalize_path(&state.app_dir.join(input));
     let allowed_roots = [
         &state.files_dir,
         &state.cache_dir,
@@ -289,19 +332,40 @@ fn resolve_sandbox_path(state: &WorkerState, input: &str) -> Result<PathBuf, Str
         &state.user_data_dir,
         &state.docs_dir,
     ];
-    if allowed_roots.iter().any(|root| resolved.starts_with(root))
-        || state
-            .extra_allowed_roots
-            .iter()
-            .any(|root| resolved.starts_with(root))
-    {
-        Ok(resolved)
-    } else {
-        Err(format!(
-            "Sandbox violation: path '{}' is outside app storage",
-            resolved.display()
-        ))
+    let allowed = |path: &Path| {
+        allowed_roots.iter().copied().chain(&state.extra_allowed_roots)
+            .any(|root| path.starts_with(root))
+    };
+    if !allowed(&resolved) {
+        return Err("EACCES: path is outside app storage".into());
     }
+    for ancestor in resolved.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let canonical = ancestor.canonicalize().map_err(|e| fs_error(&e))?;
+                if !allowed(&normalize_path(&canonical)) {
+                    return Err("EACCES: canonical path is outside app storage".into());
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(fs_error(&e)),
+        }
+    }
+    Err("EACCES: path has no accessible ancestor".into())
+}
+
+fn fs_error(error: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    let code = match error.kind() {
+        NotFound => "ENOENT",
+        AlreadyExists => "EEXIST",
+        NotADirectory => "ENOTDIR",
+        IsADirectory => "EISDIR",
+        PermissionDenied => "EACCES",
+        _ => "EIO",
+    };
+    format!("{code}: {error}")
 }
 
 fn js_err(msg: impl Into<String>) -> boa_engine::JsError {
@@ -331,13 +395,10 @@ fn host_read_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
 fn host_read_file_b64(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let path_str = arg_str(args, 0, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
-    let bytes = fs::read(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            js_err(format!("ENOENT: no such file or directory, open '{}'", path.display()))
-        } else {
-            js_err(format!("IO error reading {}: {e}", path.display()))
-        }
-    })?;
+    if path.is_dir() {
+        return Err(js_err("EISDIR: cannot read directory as a file"));
+    }
+    let bytes = fs::read(&path).map_err(|error| js_err(fs_error(&error)))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(JsValue::from(js_string!(b64)))
 }
@@ -472,7 +533,9 @@ fn host_readdir(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
 fn host_mkdir(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let path_str = arg_str(args, 0, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
-    fs::create_dir_all(&path).map_err(|e| js_err(e.to_string()))?;
+    let recursive = args.get_or_undefined(1).to_boolean();
+    let result = if recursive { fs::create_dir_all(&path) } else { fs::create_dir(&path) };
+    result.map_err(|error| js_err(fs_error(&error)))?;
     Ok(JsValue::from(true))
 }
 
@@ -548,6 +611,13 @@ fn host_sha256(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
     let digest = hasher.finalize();
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     Ok(JsValue::from(js_string!(hex)))
+}
+
+fn host_sha256_bytes(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let encoded = arg_str(args, 0, ctx)?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)
+        .map_err(|error| js_err(error.to_string()))?;
+    Ok(JsValue::from(js_string!(format!("{:x}", Sha256::digest(bytes)))))
 }
 
 fn host_random_uuid(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
@@ -637,18 +707,20 @@ fn host_os_info(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<
         .unwrap_or(8);
     let (homedir, tmpdir, app_name, app_version, app_dir, user_data, docs_dir) = with_state(|s| {
         (
-            s.files_dir.to_string_lossy().into_owned(),
-            s.cache_dir.to_string_lossy().into_owned(),
+            path_for_js(&s.files_dir),
+            path_for_js(&s.cache_dir),
             s.app_name.clone(),
             s.app_version.clone(),
-            s.app_dir.to_string_lossy().into_owned(),
-            s.user_data_dir.to_string_lossy().into_owned(),
-            s.docs_dir.to_string_lossy().into_owned(),
+            path_for_js(&s.app_dir),
+            path_for_js(&s.user_data_dir),
+            path_for_js(&s.docs_dir),
         )
     });
 
     let info = serde_json::json!({
         "platform": "android",
+        "touch": with_state(|s| s.touch),
+        "windowsHost": cfg!(windows),
         "arch": "arm64",
         "release": release,
         "totalmem": totalmem,
@@ -700,6 +772,7 @@ fn host_set_window_config(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
                     s.window_cfg.background_color = bg.to_string();
                 }
             }
+            let app_prefix = format!("{}/", path_for_js(&s.app_dir));
             if let Some(entry) = val.get("entryHtml").and_then(|v| v.as_str()) {
                 if !entry.is_empty() {
                     let (raw_path, query) = match entry.split_once('?') {
@@ -708,9 +781,15 @@ fn host_set_window_config(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
                     };
                     let decoded =
                         percent_decode(raw_path.strip_prefix("file://").unwrap_or(raw_path));
-                    let app_prefix = format!("{}/", s.app_dir.display());
                     let clean = decoded
                         .strip_prefix(&app_prefix)
+                        .or_else(|| {
+                            if cfg!(windows) {
+                                decoded.strip_prefix('/').and_then(|p| p.strip_prefix(&app_prefix))
+                            } else {
+                                None
+                            }
+                        })
                         .unwrap_or(&decoded)
                         .trim_start_matches("./")
                         .trim_start_matches('/')
@@ -723,7 +802,6 @@ fn host_set_window_config(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
             }
             if let Some(preload) = val.get("preloadScript").and_then(|v| v.as_str()) {
                 if !preload.is_empty() {
-                    let app_prefix = format!("{}/", s.app_dir.display());
                     let clean = preload
                         .strip_prefix(&app_prefix)
                         .unwrap_or(preload)
@@ -750,6 +828,12 @@ fn host_push_renderer_event(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let channel = arg_str(args, 0, ctx)?;
+    let private_touch = channel == "__e2a:touch-menu"
+        && with_state(|s| s.touch.menus_or_shortcuts());
+    if channel != "__e2a:openExternal" && !private_touch
+        && !allow_app_ipc(&channel, ipc_policy::Direction::Receive) {
+        return Ok(JsValue::from(false));
+    }
     let args_json = arg_str(args, 1, ctx)?;
     let parsed: serde_json::Value =
         serde_json::from_str(&args_json).unwrap_or(serde_json::json!([]));
@@ -771,8 +855,8 @@ fn host_set_ipc_result(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
     let payload_str = arg_str(args, 2, ctx)?;
 
     let tx_opt = with_state(|s| s.pending_ipc.remove(&req_id));
-    if let Some(tx) = tx_opt {
-        let resp = if ok {
+    if let Some(pending) = tx_opt {
+        let mut resp = if ok {
             let data = serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null);
             IpcResponse {
                 ok: true,
@@ -788,7 +872,8 @@ fn host_set_ipc_result(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
                 duration_us: 0,
             }
         };
-        let _ = tx.send(resp);
+        resp.duration_us = pending.started.elapsed().as_micros() as u64;
+        let _ = pending.reply.send(resp);
     }
     Ok(JsValue::from(true))
 }
@@ -1097,7 +1182,7 @@ fn host_dialog_save(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     Ok(JsValue::from(js_string!(out_json)))
 }
 
-#[cfg(feature = "pty")]
+#[cfg(all(feature = "pty", unix))]
 fn host_pty_spawn(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     require_cap("pty").map_err(js_err)?;
     let shell = arg_str(args, 0, ctx)?;
@@ -1147,14 +1232,21 @@ fn host_pty_spawn(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
     Ok(JsValue::from(js_string!(out)))
 }
 
-#[cfg(not(feature = "pty"))]
-fn host_pty_spawn(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Err(js_err(
-        "Feature 'pty' was stripped at compile time via --specialize",
-    ))
+#[cfg(not(all(feature = "pty", unix)))]
+fn pty_unavailable() -> JsError {
+    js_err(if cfg!(unix) {
+        "Feature 'pty' was stripped at compile time via --specialize"
+    } else {
+        "The PTY adapter requires Android or a Unix host"
+    })
 }
 
-#[cfg(feature = "pty")]
+#[cfg(not(all(feature = "pty", unix)))]
+fn host_pty_spawn(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(pty_unavailable())
+}
+
+#[cfg(all(feature = "pty", unix))]
 fn host_pty_write(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     require_cap("pty").map_err(js_err)?;
     let id = args.get_or_undefined(0).to_number(ctx)? as u32;
@@ -1163,14 +1255,12 @@ fn host_pty_write(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
     Ok(JsValue::from(true))
 }
 
-#[cfg(not(feature = "pty"))]
+#[cfg(not(all(feature = "pty", unix)))]
 fn host_pty_write(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Err(js_err(
-        "Feature 'pty' was stripped at compile time via --specialize",
-    ))
+    Err(pty_unavailable())
 }
 
-#[cfg(feature = "pty")]
+#[cfg(all(feature = "pty", unix))]
 fn host_pty_resize(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     require_cap("pty").map_err(js_err)?;
     let id = args.get_or_undefined(0).to_number(ctx)? as u32;
@@ -1180,14 +1270,12 @@ fn host_pty_resize(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
     Ok(JsValue::from(true))
 }
 
-#[cfg(not(feature = "pty"))]
+#[cfg(not(all(feature = "pty", unix)))]
 fn host_pty_resize(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Err(js_err(
-        "Feature 'pty' was stripped at compile time via --specialize",
-    ))
+    Err(pty_unavailable())
 }
 
-#[cfg(feature = "pty")]
+#[cfg(all(feature = "pty", unix))]
 fn host_pty_kill(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     require_cap("pty").map_err(js_err)?;
     let id = args.get_or_undefined(0).to_number(ctx)? as u32;
@@ -1195,15 +1283,19 @@ fn host_pty_kill(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
     Ok(JsValue::from(true))
 }
 
-#[cfg(not(feature = "pty"))]
+#[cfg(not(all(feature = "pty", unix)))]
 fn host_pty_kill(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Err(js_err(
-        "Feature 'pty' was stripped at compile time via --specialize",
-    ))
+    Err(pty_unavailable())
+}
+
+fn host_accelerator(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let text = arg_str(args, 0, ctx)?;
+    Ok(touch::accelerator(&text).map_or(JsValue::null(), |value| js_string!(value).into()))
 }
 
 fn register_host_bindings(ctx: &mut Context) -> JsResult<()> {
     let e2a = ObjectInitializer::new(ctx)
+        .function(NativeFunction::from_fn_ptr(host_accelerator), js_string!("accelerator"), 1)
         .function(NativeFunction::from_fn_ptr(host_read_file), js_string!("readFile"), 1)
         .function(NativeFunction::from_fn_ptr(host_read_file_b64), js_string!("readFileB64"), 1)
         .function(NativeFunction::from_fn_ptr(host_write_file), js_string!("writeFile"), 2)
@@ -1214,11 +1306,12 @@ fn register_host_bindings(ctx: &mut Context) -> JsResult<()> {
         .function(NativeFunction::from_fn_ptr(host_exists), js_string!("exists"), 1)
         .function(NativeFunction::from_fn_ptr(host_realpath), js_string!("realpath"), 1)
         .function(NativeFunction::from_fn_ptr(host_readdir), js_string!("readdir"), 1)
-        .function(NativeFunction::from_fn_ptr(host_mkdir), js_string!("mkdir"), 1)
+        .function(NativeFunction::from_fn_ptr(host_mkdir), js_string!("mkdir"), 2)
         .function(NativeFunction::from_fn_ptr(host_unlink), js_string!("unlink"), 1)
         .function(NativeFunction::from_fn_ptr(host_stat), js_string!("stat"), 1)
         .function(NativeFunction::from_fn_ptr(host_access), js_string!("access"), 1)
         .function(NativeFunction::from_fn_ptr(host_sha256), js_string!("sha256"), 1)
+        .function(NativeFunction::from_fn_ptr(host_sha256_bytes), js_string!("sha256Bytes"), 1)
         .function(NativeFunction::from_fn_ptr(host_random_uuid), js_string!("randomUuid"), 0)
         .function(NativeFunction::from_fn_ptr(host_os_info), js_string!("osInfo"), 0)
         .function(NativeFunction::from_fn_ptr(host_set_window_config), js_string!("setWindowConfig"), 1)
@@ -1270,6 +1363,40 @@ pub struct BoaMainEngine {
 }
 
 impl BoaMainEngine {
+    fn dispatch_invoke(
+        &mut self,
+        channel: &str,
+        args_json: &str,
+        reply: mpsc::Sender<IpcResponse>,
+        timeout: Duration,
+    ) -> Option<u64> {
+        if !allow_app_ipc(channel, ipc_policy::Direction::Invoke) {
+            let _ = reply.send(ipc_failure("IPC channel is not allowed"));
+            return None;
+        }
+        let Some(context) = self.ctx.as_mut() else {
+            let _ = reply.send(ipc_failure("Runtime not initialized"));
+            return None;
+        };
+        let started = Instant::now();
+        let id = with_state(|state| {
+            let id = state.next_req_id;
+            state.next_req_id += 1;
+            state.pending_ipc.insert(id, PendingInvoke { reply, started, deadline: started + timeout });
+            id
+        });
+        let channel = serde_json::Value::String(channel.into());
+        let args = serde_json::Value::String(args_json.into());
+        let script = format!("globalThis.__e2aInvoke({id}, {channel}, {args});");
+        if let Err(error) = context.eval(Source::from_bytes(script.as_bytes())) {
+            if let Some(pending) = with_state(|state| state.pending_ipc.remove(&id)) {
+                let _ = pending.reply.send(ipc_failure(format!("IPC eval error: {error}")));
+            }
+            return None;
+        }
+        context.run_jobs();
+        Some(id)
+    }
     pub fn new() -> Self {
         Self { ctx: None }
     }
@@ -1286,6 +1413,9 @@ impl JsMainEngine for BoaMainEngine {
         app_version: String,
         allowed_caps_json: String,
     ) -> WindowConfig {
+        let files_dir = normalize_path(&files_dir);
+        let cache_dir = normalize_path(&cache_dir);
+        let app_dir = normalize_path(&app_dir);
         let user_data_dir = files_dir.join("userData");
         let docs_dir = files_dir.join("documents");
         let _ = fs::create_dir_all(&user_data_dir);
@@ -1310,6 +1440,7 @@ impl JsMainEngine for BoaMainEngine {
         let mut extra_allowed_roots = Vec::new();
         for dir in [&files_dir, &cache_dir, &app_dir, &user_data_dir, &docs_dir] {
             if let Ok(canon) = fs::canonicalize(dir) {
+                let canon = normalize_path(&canon);
                 if canon != *dir && !extra_allowed_roots.contains(&canon) {
                     extra_allowed_roots.push(canon);
                 }
@@ -1326,6 +1457,8 @@ impl JsMainEngine for BoaMainEngine {
             s.app_name = app_name;
             s.app_version = app_version;
             s.allowed_caps = allowed_caps;
+            s.ipc_policy = ipc_policy::load(&app_dir);
+            s.touch = touch::Features::load(&app_dir);
             s.window_cfg = init_cfg;
             s.timers.clear();
             s.compat_gaps.clear();
@@ -1363,12 +1496,8 @@ impl JsMainEngine for BoaMainEngine {
                 })
                 .unwrap_or(false);
 
-            let main_dir = main_full
-                .parent()
-                .unwrap_or(&app_dir)
-                .to_string_lossy()
-                .into_owned();
-            let main_file = main_full.to_string_lossy().into_owned();
+            let main_dir = path_for_js(main_full.parent().unwrap_or(&app_dir));
+            let main_file = path_for_js(&main_full);
 
             let setup_globals = format!(
                 "globalThis.__dirname = {}; globalThis.__filename = {}; globalThis.__e2aMainRequire = globalThis.__e2aMakeRequire(globalThis.__dirname);",
@@ -1424,61 +1553,23 @@ impl JsMainEngine for BoaMainEngine {
         cfg
     }
 
+    #[cfg(test)]
     fn invoke_ipc(&mut self, channel: String, args_json: String) -> IpcResponse {
-        let Some(ref mut ctx) = self.ctx else {
-            return IpcResponse {
-                ok: false,
-                data: serde_json::Value::Null,
-                error: Some("Runtime not initialized".into()),
-                duration_us: 0,
-            };
-        };
-
-        let req_id = with_state(|s| {
-            let id = s.next_req_id;
-            s.next_req_id += 1;
-            id
-        });
-        let (res_tx, res_rx) = mpsc::channel();
-        with_state(|s| {
-            s.pending_ipc.insert(req_id, res_tx);
-        });
-
-        let call_js = format!(
-            "globalThis.__e2aInvoke({req_id}, {}, {});",
-            serde_json::to_string(&channel).unwrap_or_else(|_| "\"\"".into()),
-            serde_json::to_string(&args_json).unwrap_or_else(|_| "\"[]\"".into()),
-        );
-
-        if let Err(e) = ctx.eval(Source::from_bytes(call_js.as_bytes())) {
-            with_state(|s| s.pending_ipc.remove(&req_id));
-            return IpcResponse {
-                ok: false,
-                data: serde_json::Value::Null,
-                error: Some(format!("IPC eval error: {e}")),
-                duration_us: 0,
-            };
-        }
-
-        ctx.run_jobs();
-
-        match res_rx.try_recv() {
-            Ok(r) => r,
-            Err(_) => {
-                with_state(|s| s.pending_ipc.remove(&req_id));
-                IpcResponse {
-                    ok: false,
-                    data: serde_json::Value::Null,
-                    error: Some(format!(
-                        "IPC handler for '{channel}' did not settle synchronously in microtask queue"
-                    )),
-                    duration_us: 0,
-                }
-            }
-        }
+        let (reply, result) = mpsc::channel();
+        let id = self.dispatch_invoke(&channel, &args_json, reply, Duration::from_secs(1));
+        result.try_recv().unwrap_or_else(|_| {
+            if let Some(id) = id { with_state(|state| state.pending_ipc.remove(&id)); }
+            ipc_failure("IPC handler has not settled")
+        })
     }
 
     fn send_ipc(&mut self, channel: String, args_json: String) {
+        let private_touch = channel == "__e2a:touch-select"
+            && with_state(|s| s.touch.menus_or_shortcuts());
+        if channel != "__e2a:did-finish-load" && !private_touch
+            && !allow_app_ipc(&channel, ipc_policy::Direction::Send) {
+            return;
+        }
         if let Some(ref mut ctx) = self.ctx {
             let call_js = format!(
                 "globalThis.__e2aSend({}, {});",
@@ -1506,6 +1597,7 @@ impl JsMainEngine for BoaMainEngine {
         }
     }
 
+    #[cfg(all(feature = "pty", unix))]
     fn on_pty_data(&mut self, id: u32, data: String) {
         if let Some(ref mut ctx) = self.ctx {
             let call_js = format!(
@@ -1517,6 +1609,7 @@ impl JsMainEngine for BoaMainEngine {
         }
     }
 
+    #[cfg(all(feature = "pty", unix))]
     fn on_pty_exit(&mut self, id: u32, exit_code: i32) {
         if let Some(ref mut ctx) = self.ctx {
             let call_js =
@@ -1584,6 +1677,8 @@ fn run_worker_loop(
             app_name: String::new(),
             app_version: String::new(),
             allowed_caps: HashSet::new(),
+            ipc_policy: None,
+            touch: touch::Features::default(),
             window_cfg: WindowConfig {
                 ok: false,
                 title: String::new(),
@@ -1616,7 +1711,17 @@ fn run_worker_loop(
             engine.tick_timers(due);
         }
 
-        let cmd_opt = match next_timer_timeout() {
+        let ipc_timeout = with_state(|state| {
+            let now = Instant::now();
+            state.pending_ipc.retain(|_, pending| {
+                if pending.deadline > now { return true; }
+                let _ = pending.reply.send(ipc_failure("IPC handler timed out"));
+                false
+            });
+            state.pending_ipc.values().map(|pending| pending.deadline.saturating_duration_since(now)).min()
+        });
+        let wait = next_timer_timeout().into_iter().chain(ipc_timeout).min();
+        let cmd_opt = match wait {
             Some(wait) => match cmd_rx.recv_timeout(wait) {
                 Ok(c) => Some(c),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1656,17 +1761,16 @@ fn run_worker_loop(
                 args_json,
                 reply,
             } => {
-                let resp = engine.invoke_ipc(channel, args_json);
-                let _ = reply.send(resp);
+                engine.dispatch_invoke(&channel, &args_json, reply, IPC_HANDLER_TIMEOUT);
             }
             RuntimeCmd::SendIpc { channel, args_json } => {
                 engine.send_ipc(channel, args_json);
             }
-            #[cfg(feature = "pty")]
+            #[cfg(all(feature = "pty", unix))]
             RuntimeCmd::PtyData { id, data } => {
                 engine.on_pty_data(id, data);
             }
-            #[cfg(feature = "pty")]
+            #[cfg(all(feature = "pty", unix))]
             RuntimeCmd::PtyExit { id, exit_code } => {
                 engine.on_pty_exit(id, exit_code);
             }
@@ -1689,6 +1793,8 @@ fn install_isolated_worker_state(files_dir: &Path, cache_dir: &Path, app_dir: &P
             app_name: app_name.to_string(),
             app_version: env!("CARGO_PKG_VERSION").into(),
             allowed_caps: HashSet::new(),
+            ipc_policy: None,
+            touch: touch::Features::default(),
             window_cfg: WindowConfig {
                 ok: true,
                 title: app_name.to_string(),
@@ -1923,14 +2029,13 @@ pub fn runtime_invoke_ipc(channel: String, args_json: String) -> IpcResponse {
         args_json,
         reply: tx,
     });
-    let mut resp = rx.recv().unwrap_or_else(|e| IpcResponse {
+    let resp = rx.recv_timeout(IPC_HANDLER_TIMEOUT + Duration::from_secs(5)).unwrap_or_else(|e| IpcResponse {
         ok: false,
         data: serde_json::Value::Null,
         error: Some(format!("IPC channel error: {e}")),
         duration_us: 0,
     });
     let elapsed_us = started.elapsed().as_micros().max(1) as u64;
-    resp.duration_us = elapsed_us;
     bridge.ipc_count.fetch_add(1, Ordering::Relaxed);
     bridge.total_ipc_us.fetch_add(elapsed_us, Ordering::Relaxed);
     bridge.last_ipc_us.store(elapsed_us, Ordering::Relaxed);
@@ -1967,6 +2072,10 @@ pub fn runtime_get_telemetry() -> TelemetrySnapshot {
     let last = bridge.last_ipc_us.load(Ordering::Relaxed);
     let avg = if count > 0 { total / count } else { 0 };
     TelemetrySnapshot {
+        #[cfg(target_os = "android")]
+        runtime_heap_bytes: Some(memory::allocated_bytes()),
+        #[cfg(not(target_os = "android"))]
+        runtime_heap_bytes: None,
         engine: "Rust + Boa TC39 ESM (WebMessageChannel)".into(),
         vm_rss_kb: rss_kb,
         threads,
@@ -2072,7 +2181,7 @@ pub extern "C" fn __e2a_rt_marker_v1() -> u32 {
     1
 }
 
-#[cfg(feature = "pty")]
+#[cfg(all(feature = "pty", unix))]
 #[no_mangle]
 pub extern "C" fn __e2a_cap_pty() -> u32 {
     1
@@ -2109,6 +2218,59 @@ pub extern "system" fn Java_dev_electron2apk_runtime_RustBridge_nativeGetTelemet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_ipc_policy_enforces_exact_direction_and_reserves_internal_events() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("app");
+        fs::create_dir(&app).unwrap();
+        fs::write(
+            app.join("e2a-ipc-policy.json"),
+            r#"{"schema":"e2a.ipc/v1","allowList":{"invoke":["read"],"send":["write"],"receive":["updated"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            app.join("main.cjs"),
+            r#"
+                const {ipcMain, BrowserWindow} = require('electron');
+                const win = new BrowserWindow();
+                let value = 0;
+                const write = (_, n) => {
+                    value = n;
+                    win.webContents.send('updated', n);
+                    win.webContents.send('unlisted', n);
+                };
+                ipcMain.on('write', write);
+                ipcMain.on('read', write);
+                ipcMain.handle('read', () => value);
+                ipcMain.handle('write', () => 999);
+                ipcMain.handle('__e2a:did-finish-load', () => 999);
+                win.webContents.on('did-finish-load', () => { value = 3; });
+            "#,
+        )
+        .unwrap();
+        let files = temp.path().join("files");
+        let cache = temp.path().join("cache");
+        install_isolated_worker_state(&files, &cache, &app, "policy-test");
+        let mut engine = BoaMainEngine::new();
+        let cfg = engine.init(
+            files, cache, app, "main.cjs".into(), "policy-test".into(), "1".into(), "[]".into(),
+        );
+        assert!(cfg.ok, "{:?}", cfg.error);
+        engine.send_ipc("read".into(), "[4]".into());
+        assert_eq!(engine.invoke_ipc("read".into(), "[]".into()).data, 0);
+        assert!(!engine.invoke_ipc("write".into(), "[]".into()).ok);
+        assert!(!engine.invoke_ipc("__e2a:did-finish-load".into(), "[]".into()).ok);
+        engine.send_ipc("write".into(), "[9]".into());
+        assert_eq!(engine.invoke_ipc("read".into(), "[]".into()).data, 9);
+        let events = with_state(|state| {
+            state.renderer_events.lock().unwrap().iter()
+                .map(|event| event.channel.clone()).collect::<Vec<_>>()
+        });
+        assert_eq!(events, vec!["updated"]);
+        engine.send_ipc("__e2a:did-finish-load".into(), "[]".into());
+        assert_eq!(engine.invoke_ipc("read".into(), "[]".into()).data, 3);
+    }
     use tempfile::tempdir;
 
     #[test]

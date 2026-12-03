@@ -284,46 +284,57 @@ pub const JS_BOOTSTRAP: &str = r#"
     };
   }
 
+  function pathRoot(s) {
+    if (osInfo.windowsHost) {
+      const winRoot = s.match(/^(?:[A-Za-z]:\/|\/\/[^/]+\/[^/]+(?:\/|$))/);
+      if (winRoot) return winRoot[0].replace(/\/?$/, '/');
+    }
+    return s.startsWith('/') ? '/' : '';
+  }
+
   const pathMod = {
     sep: '/',
     delimiter: ':',
     join: (...parts) => {
       const cleaned = [];
-      let isAbs = false;
+      let root = '';
       for (const part of parts) {
         if (part === undefined || part === null) continue;
-        const s = String(part);
+        let s = String(part);
         if (!s) continue;
-        if (cleaned.length === 0 && s.startsWith('/')) isAbs = true;
+        if (!root && cleaned.length === 0) {
+          root = pathRoot(s);
+          s = s.slice(root.length);
+        }
         for (const seg of s.split('/')) {
           if (!seg || seg === '.') continue;
           if (seg === '..') {
             if (cleaned.length > 0 && cleaned[cleaned.length - 1] !== '..') cleaned.pop();
-            else if (!isAbs) cleaned.push('..');
+            else if (!root) cleaned.push('..');
           } else {
             cleaned.push(seg);
           }
         }
       }
-      const res = (isAbs ? '/' : '') + cleaned.join('/');
-      return res || (isAbs ? '/' : '.');
+      return root + cleaned.join('/') || '.';
     },
     resolve: (...parts) => {
       let acc = osInfo.appDir;
       for (const p of parts) {
         if (!p) continue;
         const s = String(p);
-        acc = s.startsWith('/') ? pathMod.join(s) : pathMod.join(acc, s);
+        acc = pathMod.isAbsolute(s) ? pathMod.join(s) : pathMod.join(acc, s);
       }
       return acc;
     },
     dirname: (p) => {
       const s = String(p);
-      if (s === '/') return '/';
+      const root = pathRoot(s);
+      if (root.length >= s.length && root) return root;
       const trimmed = s.length > 1 && s.endsWith('/') ? s.slice(0, -1) : s;
       const idx = trimmed.lastIndexOf('/');
       if (idx < 0) return '.';
-      if (idx === 0) return '/';
+      if (idx < root.length) return root;
       return trimmed.slice(0, idx);
     },
     basename: (p, ext) => {
@@ -338,7 +349,7 @@ pub const JS_BOOTSTRAP: &str = r#"
       return idx > 0 ? base.slice(idx) : '';
     },
     normalize: (p) => pathMod.join(String(p)),
-    isAbsolute: (p) => String(p).startsWith('/'),
+    isAbsolute: (p) => Boolean(pathRoot(String(p))),
     win32: { normalize: (p) => String(p) },
     posix: null,
   };
@@ -435,8 +446,8 @@ pub const JS_BOOTSTRAP: &str = r#"
       try { return JSON.parse(__e2a.readdir(String(p))); }
       catch (e) { throw wrapHostError(e); }
     },
-    mkdir: async (p) => {
-      try { return __e2a.mkdir(String(p)); }
+    mkdir: async (p, options) => {
+      try { return __e2a.mkdir(String(p), Boolean(options && options.recursive)); }
       catch (e) { throw wrapHostError(e); }
     },
     unlink: async (p) => {
@@ -513,8 +524,8 @@ pub const JS_BOOTSTRAP: &str = r#"
       try { return JSON.parse(__e2a.readdir(String(p))); }
       catch (e) { throw wrapHostError(e); }
     },
-    mkdirSync: (p) => {
-      try { return __e2a.mkdir(String(p)); }
+    mkdirSync: (p, options) => {
+      try { return __e2a.mkdir(String(p), Boolean(options && options.recursive)); }
       catch (e) { throw wrapHostError(e); }
     },
     unlinkSync: (p) => {
@@ -577,14 +588,14 @@ pub const JS_BOOTSTRAP: &str = r#"
   const cryptoMod = {
     randomUUID: () => __e2a.randomUuid(),
     createHash: (_alg) => {
-      let buf = '';
+      const chunks = [];
       return {
-        update(chunk) {
-          buf += (chunk instanceof Uint8Array) ? chunk.toString('utf8') : String(chunk);
+        update(chunk, encoding) {
+          chunks.push(E2ABuffer.from(chunk instanceof Uint8Array ? chunk : String(chunk), encoding));
           return this;
         },
         digest(_enc) {
-          return __e2a.sha256(buf);
+          return __e2a.sha256Bytes(bytesToBase64(E2ABuffer.concat(chunks)));
         },
       };
     },
@@ -593,10 +604,16 @@ pub const JS_BOOTSTRAP: &str = r#"
   const urlMod = {
     fileURLToPath: (u) => {
       const s = typeof u === 'string' ? u : (u && u.href ? String(u.href) : String(u));
-      return decodeURIComponent(s.replace(/^file:\/\//, ''));
+      const path = decodeURIComponent(s.replace(/^file:\/\//, ''));
+      if (osInfo.windowsHost && /^[/]?[A-Za-z]:\//.test(path)) return path.replace(/^\//, '');
+      if (osInfo.windowsHost && /^file:\/\/[^/]/.test(s)) return '//' + path;
+      return path;
     },
     pathToFileURL: (p) => {
-      const href = 'file://' + encodeURI(pathMod.resolve(String(p)));
+      const path = pathMod.resolve(String(p));
+      const prefix = osInfo.windowsHost && path.startsWith('//') ? 'file:' :
+        path.startsWith('/') ? 'file://' : 'file:///';
+      const href = prefix + encodeURI(path);
       return { href, toString: () => href };
     },
     format: (obj) => {
@@ -971,6 +988,77 @@ pub const JS_BOOTSTRAP: &str = r#"
     return {};
   }
 
+  const touchFlags = osInfo.touch || {};
+  let applicationMenu = null;
+  let activeTouchMenu = null;
+  let nextMenuId = 1;
+  const menuCallbacks = new Map();
+  const shortcuts = new Map();
+
+  function menuItems(template, prefix = 'item-', depth = 0) {
+    if (!Array.isArray(template) || depth > 12) return [];
+    return template.slice(0, 100).map((entry, index) => {
+      const item = entry || {};
+      const id = prefix + index;
+      const enabled = item.enabled !== false;
+      const submenu = menuItems(item.submenu, id + '-', depth + 1);
+      const accelerator = item.accelerator ? __e2a.accelerator(String(item.accelerator)) : null;
+      const clickable = enabled && typeof item.click === 'function';
+      if (clickable) menuCallbacks.set(id, () => item.click(item, windows[0], {}));
+      return {id, originalId: item.id == null ? null : String(item.id),
+        label: String(item.label || item.role || '').slice(0, 256),
+        role: item.role == null ? null : String(item.role), enabled, accelerator,
+        type: String(item.type || (submenu.length ? 'submenu' : 'normal')),
+        checked: Boolean(item.checked), clickable, submenu};
+    });
+  }
+
+  function publishTouchMenu(menu, popup) {
+    if (!(touchFlags.menus || touchFlags.shortcuts)) return;
+    activeTouchMenu = menu;
+    menuCallbacks.clear();
+    const prefix = 'item-' + nextMenuId++ + '-';
+    const items = menuItems(menu && menu.items, prefix);
+    const keys = [...shortcuts].map(([accelerator, callback], index) => {
+      const id = prefix + 'shortcut-' + index;
+      menuCallbacks.set(id, callback);
+      return {id, accelerator, clickable:true};
+    });
+    __e2a.pushRendererEvent('__e2a:touch-menu', JSON.stringify([items, keys, popup]));
+  }
+
+  const Menu = {
+    buildFromTemplate: (items) => {
+      const menu = {items, popup: () => publishTouchMenu(menu, true)};
+      return menu;
+    },
+    setApplicationMenu: (menu) => {
+      applicationMenu = menu;
+      publishTouchMenu(menu, false);
+    },
+    getApplicationMenu: () => applicationMenu,
+  };
+
+  const globalShortcut = {
+    register: (shortcut, callback) => {
+      if (!touchFlags.shortcuts || typeof callback !== 'function') return false;
+      const normalized = __e2a.accelerator(String(shortcut));
+      if (!normalized || shortcuts.has(normalized)) return false;
+      shortcuts.set(normalized, callback);
+      publishTouchMenu(activeTouchMenu || applicationMenu, false);
+      return true;
+    },
+    isRegistered: (shortcut) => shortcuts.has(__e2a.accelerator(String(shortcut))),
+    unregister: (shortcut) => {
+      shortcuts.delete(__e2a.accelerator(String(shortcut)));
+      publishTouchMenu(activeTouchMenu || applicationMenu, false);
+    },
+    unregisterAll: () => {
+      shortcuts.clear();
+      publishTouchMenu(activeTouchMenu || applicationMenu, false);
+    },
+  };
+
   const electronMod = {
     app,
     BrowserWindow,
@@ -997,10 +1085,8 @@ pub const JS_BOOTSTRAP: &str = r#"
         return JSON.parse(__e2a.dialogSave(JSON.stringify(opts)));
       },
     },
-    Menu: {
-      setApplicationMenu: () => {},
-      buildFromTemplate: () => ({ popup: () => {} }),
-    },
+    Menu,
+    globalShortcut,
     Tray: function () { return { setToolTip: () => {}, setContextMenu: () => {}, on: () => {} }; },
     screen: {
       getPrimaryDisplay: () => ({ id: 1, bounds: { x: 0, y: 0, width: 1080, height: 2400 }, workArea: { x: 0, y: 0, width: 1080, height: 2400 }, scaleFactor: 2.5 }),
@@ -1048,7 +1134,7 @@ pub const JS_BOOTSTRAP: &str = r#"
       .then((res) => __e2a.setIpcResult(reqId, true, JSON.stringify(res === undefined ? null : res)))
       .catch((err) => {
         const msg = String(err && (err.stack || err.message || err));
-        console.error('IPC handler error [' + channel + ']:', msg);
+        console.error('IPC handler rejected');
         __e2a.setIpcResult(reqId, false, msg);
       });
   };
@@ -1057,6 +1143,17 @@ pub const JS_BOOTSTRAP: &str = r#"
     if (channel === '__e2a:did-finish-load') {
       if (windows[0] && windows[0].webContents) {
         windows[0].webContents.emit('did-finish-load');
+      }
+      if (activeTouchMenu || applicationMenu || shortcuts.size) {
+        publishTouchMenu(activeTouchMenu || applicationMenu, false);
+      }
+      return;
+    }
+    if (channel === '__e2a:touch-select') {
+      const id = JSON.parse(argsJson || '[]')[0];
+      if (typeof id === 'string') {
+        const handler = menuCallbacks.get(id);
+        if (handler) handler();
       }
       return;
     }
@@ -1275,7 +1372,7 @@ pub const JS_BOOTSTRAP: &str = r#"
       const key = String(id);
       if (Object.prototype.hasOwnProperty.call(moduleCache, key)) return moduleCache[key];
 
-      const isRel = key.startsWith('./') || key.startsWith('../') || key.startsWith('/');
+      const isRel = key.startsWith('./') || key.startsWith('../') || pathMod.isAbsolute(key);
       if (!isRel) {
         const adapted = loadAdapter(key);
         if (adapted !== undefined) return adapted;
